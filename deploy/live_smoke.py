@@ -94,6 +94,9 @@ class LiveBridge:
                 headers=headers)
         if method and method.startswith("notifications/"):
             return web.Response(status=202)
+        if method == "ping":
+            return web.json_response(
+                {"jsonrpc": "2.0", "id": msg_id, "result": {}})
         if method == "tools/list":
             tools = [{"name": n, "description": n,
                       "inputSchema": schema(*self._sr(n))} for n in TOOLS]
@@ -197,6 +200,9 @@ async def main() -> int:
             name = mcp.find_tool("get-data-by-code")
             text = await mcp.call_tool(name, {"code": 'return "SB_LIVE_PLACE:1:1"'})
             check("live tools/call round trip", "SB_LIVE_PLACE" in text)
+            latency = await mcp.ping(timeout=5)
+            check("live ping health check", 0.0 <= latency < 5.0,
+                  f"{latency * 1000:.1f} ms round trip")
     except Exception as exc:
         check("bridge tool discovery", False, str(exc))
 
