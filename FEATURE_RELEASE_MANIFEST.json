@@ -1,0 +1,14 @@
+{
+  "name": "ScriptBot stronger feature verification",
+  "release_date": "2026-11-08",
+  "origin": "scriptbot_feature_verification_upgrade_20261108.zip",
+  "verification": "offline passed; Discord UI and actual UGPhone not live verified",
+  "source_sha256": {
+    "feature_audit.py": "c63b721274ffe84e86008d2aaa811f20dfe8c1b044f26aeb8b6945a1c1e457ed",
+    "feature_receipts.py": "f85c7746861338639ace94657bb5369f98db4535256ca0c4c20d8a6236ca7c18",
+    "discord_app.py": "25a766c92c80cf08adca08a24d29cb066a7c021ba96f9cea4dce284ac49c866e",
+    "pipeline.py": "731ed33f390fe1c0b69e4df9b50b58b8029c0c278797992e11ded2f5e2018607",
+    "deploy/selftest.sh": "5f804ed1c3c38ff07884a2ecbfd577826da23b2179e54917d24ba73a5d57f6f5",
+    "tests/test_stronger_features.py": "12be8c8545837b28d14fd8ac3078346d1fbe97184ca869169fb85d791d596959"
+  }
+}

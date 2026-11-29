@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "release": "vps-readiness-hardening-20261110",
+  "baseline": "scriptbot_self_healing_verification_20261110.zip",
+  "files": [
+    {
+      "path": "README.md",
+      "before_sha256": "6efaa576bfcd3fd32590eb4cf3138a27b2adb0a74d18288d0aab21030ac7d613",
+      "after_sha256": "32017bcf13dfc48fbbd606552c1ceb6480c9f8175801761d7341d11ddc99f37e"
+    },
+    {
+      "path": "VPS_READINESS_HARDENING_20261110.md",
+      "before_sha256": null,
+      "after_sha256": "919ea530336b4814533ec7ef99965c86c72ddf15ad530783d060f842cd4ff88b"
+    },
+    {
+      "path": "bot.py",
+      "before_sha256": "15a2ee4a54d4dba92500d3aa5ce16092ba2546024a979990c0983453e3f28417",
+      "after_sha256": "bc77c54f994b5dff9d5a31039b17f52af7c1eb94d46b676719b08e25a11f838b"
+    },
+    {
+      "path": "discord_app.py",
+      "before_sha256": "c6907c1abf0256bb6fc05cea3348878133604ded0903f144cac648e4184be156",
+      "after_sha256": "b4000b3dcb072c6e74c6b5b4fc352b84082223fb9dfdc5372fac137861b6c09d"
+    },
+    {
+      "path": "instance_guard.py",
+      "before_sha256": null,
+      "after_sha256": "f2b40745c1cc83c9b06fd9cdf91edbdcd984dd7cbfaf37731feaadff0509cffb"
+    },
+    {
+      "path": "production_readiness.py",
+      "before_sha256": null,
+      "after_sha256": "395c712d03738220db77ce0d92090db18da19daf7537a74ffcc9f8bde7a0df60"
+    },
+    {
+      "path": "session_supervisor.py",
+      "before_sha256": "4c8f18b2656378f649bfdf4ca3b9c703de692b72fe535a6aa20e4fefe5d0ff8c",
+      "after_sha256": "be2e1027c5e357d9c7d76d3933805ec34eebb79874eac9744146650bb1903cad"
+    },
+    {
+      "path": "tests/test_instance_entrypoint.py",
+      "before_sha256": null,
+      "after_sha256": "834f412935186389a892c1c5d2729df9bafbe7d5400530d76a18a13a9e279612"
+    },
+    {
+      "path": "tests/test_production_readiness.py",
+      "before_sha256": null,
+      "after_sha256": "389455180c8cbf99c31523658b4fa57b090a480dc9a86ca818043ee6fef7053e"
+    }
+  ]
+}

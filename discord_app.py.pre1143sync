@@ -1,0 +1,1691 @@
+from __future__ import annotations
+
+import asyncio
+import datetime
+import logging
+import os
+import re
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
+import store
+from config import Config
+from pipeline import Pipeline, Result, VerificationFailed, BusyRun
+
+LOG = logging.getLogger("scriptbot.discord")
+_ACTIVE_STORE = None
+
+PINK = 0xFF8FAB
+GREEN = 0x7BD88F
+RED = 0xE75480
+FOOTER = ""
+
+# --- Custom Ivory emoji set ---
+# The bot uploads emojis/ivory_*.png to its guilds once and then swaps the
+# plain unicode emojis in its cards for the custom ones. If the upload is not
+# possible, every message silently falls back to the unicode emojis.
+EMOJI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emojis")
+
+EMOJI_UNI_MAP = {
+    "ivory_load": "\U0001f504",   # working / initializing
+    "ivory_gear": "\u2699\ufe0f",  # processing
+    "ivory_down": "\U0001f4e5",   # downloading
+    "ivory_up": "\U0001f4e4",     # output ready
+    "ivory_flask": "\U0001f9ea",   # sandbox
+    "ivory_check": "\u2705",       # success
+    "ivory_warn": "\u26a0\ufe0f", # warning
+    "ivory_error": "\u274c",       # error
+    "ivory_ai": "\U0001f914",      # AI rewrite
+    "ivory_game": "\U0001f3ae",    # minigame / game
+    "ivory_clock": "\u23f1\ufe0f", # time's up
+    "ivory_trophy": "\U0001f3c6", # winner
+    "ivory_flag": "\U0001f3c1",   # finished
+    "ivory_gift": "\U0001f381",   # keys
+    "ivory_stop": "\U0001f6d1",   # stopped
+    "ivory_bolt": "\u26a1",       # fast
+    "ivory_tag": "\U0001f3f7\ufe0f",  # tag
+    "ivory_star": "\u2b50",       # star
+    "ivory_party": "\U0001f389",  # celebration
+    "ivory_q": "\u2753",          # question
+}
+
+EMOJI_ALIASES = {
+    "\u2699": "ivory_gear",
+    "\u26a0": "ivory_warn",
+    "\u23f1": "ivory_clock",
+    "\u231b": "ivory_clock",
+    "\u23f3": "ivory_clock",
+    "\U0001f3ad": "ivory_game",
+    "\U0001f6ab": "ivory_error",
+}
+
+EMOJI_MAP: dict[str, str] = {}  # name -> "<:ivory_x:id>" once uploaded
+
+# longest-first so "\u26a0\ufe0f" is replaced before the bare "\u26a0"
+_EMOJI_SUB_RULES = sorted(
+    [(u, n) for n, u in EMOJI_UNI_MAP.items()]
+    + [(u, n) for u, n in EMOJI_ALIASES.items()],
+    key=lambda kv: -len(kv[0]),
+)
+
+
+def emo(name: str) -> str:
+    """Custom emoji string for a name, or its unicode fallback."""
+    return EMOJI_MAP.get(name) or EMOJI_UNI_MAP.get(name, "")
+
+
+def emo_button(name: str) -> discord.PartialEmoji:
+    """Emoji for a ui.Button - PartialEmoji so custom emojis render properly."""
+    return discord.PartialEmoji.from_str(emo(name))
+
+
+def _sub_emojis(text) -> str:
+    """Swap unicode emojis for the custom Ivory set when it's available."""
+    text = str(text)
+    if not EMOJI_MAP:
+        return text
+    for uni, name in _EMOJI_SUB_RULES:
+        if uni in text:
+            text = text.replace(uni, EMOJI_MAP[name])
+    return text
+
+
+def _fit_v2_text(text: str) -> str:
+    """Cap a TextDisplay body at 4000 chars without cutting an emoji tag."""
+    if len(text) <= 4000:
+        return text
+    text = text[:4000]
+    cut = text.rfind("<:")
+    if cut != -1 and ">" not in text[cut:]:
+        text = text[:cut]
+    return text
+
+
+async def sync_ivory_emojis(bot: commands.Bot) -> None:
+    """Upload the Ivory emoji set to the bot's guilds once; reuse after restarts."""
+    global EMOJI_MAP
+    state_path = os.path.join(bot.config.data_dir, "emoji_map.json")
+    saved: dict = {}
+    try:
+        if os.path.exists(state_path):
+            import json as _json
+
+            with open(state_path, "r", encoding="utf-8") as handle:
+                loaded = _json.load(handle)
+            if isinstance(loaded, dict):
+                saved = loaded
+    except Exception as exc:  # corrupt state is not fatal
+        LOG.warning("emoji map unreadable: %s", exc)
+
+    changed = False
+    for guild in bot.guilds:
+        existing = {e.name: e for e in guild.emojis}
+        for name in EMOJI_UNI_MAP:
+            if name in existing:
+                saved[name] = f"<:{name}:{existing[name].id}>"
+                continue
+            path = os.path.join(EMOJI_DIR, f"{name}.png")
+            if not os.path.exists(path):
+                LOG.info("emoji %s.png missing - keeping the default", name)
+                continue
+            try:
+                with open(path, "rb") as handle:
+                    created = await guild.create_custom_emoji(
+                        name=name, image=handle.read(),
+                        reason="ScriptBot custom emoji set")
+                saved[name] = f"<:{name}:{created.id}>"
+                changed = True
+                LOG.info("uploaded emoji %s to guild %s", name, guild.id)
+            except discord.Forbidden:
+                LOG.warning(
+                    "no Manage Emojis permission in guild %s - using default emojis",
+                    guild.id)
+            except Exception as exc:
+                LOG.warning("emoji %s upload failed: %s", name, exc)
+
+    EMOJI_MAP = dict(saved)
+    if EMOJI_MAP and changed:
+        try:
+            import json as _json
+
+            with open(state_path, "w", encoding="utf-8") as handle:
+                _json.dump(EMOJI_MAP, handle, indent=2)
+        except Exception as exc:
+            LOG.warning("emoji map save failed: %s", exc)
+    if EMOJI_MAP:
+        LOG.info("%d custom emoji active", len(EMOJI_MAP))
+
+class ScriptBot(commands.Bot):
+    def __init__(self, config: Config) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+        super().__init__(
+            command_prefix=config.command_prefix,
+            intents=intents,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        self.config = config
+        self.pipeline = Pipeline(config)
+        self.store = store.Store(config.data_dir)
+        self.pending: dict[int, dict] = {}
+        self._runs: dict[str, tuple[asyncio.Task, object | None]] = {}
+        global _ACTIVE_STORE
+        _ACTIVE_STORE = self.store
+
+    async def setup_hook(self) -> None:
+        self.add_view(ChannelMenuView(self))
+        if self.config.guild_ids:
+            for gid in self.config.guild_ids:
+                guild = discord.Object(id=gid)
+                self.tree.copy_global_to(guild=guild)
+                await self.tree.sync(guild=guild)
+                LOG.info("synced commands to guild %s", gid)
+        else:
+            await self.tree.sync()
+            LOG.info("synced global commands")
+
+    async def on_ready(self) -> None:
+        LOG.info("logged in as %s (%s)", self.user, getattr(self.user, "id", "?"))
+        try:
+            await sync_ivory_emojis(self)
+        except Exception as exc:
+            LOG.warning("emoji sync failed: %s", exc)
+        if not _presence_tick.is_running():
+            try:
+                _presence_tick.start(self)
+            except RuntimeError as exc:
+                LOG.debug("presence loop already running: %s", exc)
+
+
+_CLIENT_LINE = re.compile(r"([0-9a-fA-F-]{8,})\s*\|\s*([^@\n]+)@([^(]+)\(place=(\d+)")
+
+
+def _should_autobuild(session: dict) -> bool:
+    """First join or capped auto-retry after failure, never an endless loop."""
+    if session.get("auto_built"):
+        return False
+    try:
+        if int(session.get("auto_failures") or 0) >= 3:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if session.get("next_auto_attempt_at"):
+        try:
+            next_at = datetime.datetime.fromisoformat(
+                str(session["next_auto_attempt_at"]).replace("Z", "+00:00")
+            )
+            if next_at > datetime.datetime.now(datetime.timezone.utc):
+                return False
+        except (TypeError, ValueError):
+            # Malformed retry timestamp is not permission to spam builds.
+            return False
+    try:
+        if int(session.get("current_version") or 0) > 0:
+            return False
+    except (TypeError, ValueError):
+        pass
+    try:
+        return int(session.get("place_id") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+async def _connected_places(bot: ScriptBot) -> set[int]:
+    """Place IDs with a live executor, best effort (never raises)."""
+    try:
+        async with bot.pipeline._mcp() as mcp:
+            await mcp.list_tools()
+            raw = await bot.pipeline._safe(mcp, ("list-clients", "clients"))
+    except Exception as exc:
+        LOG.debug("presence check failed: %s", exc)
+        return set()
+    if not raw or "no roblox client" in raw.lower():
+        return set()
+    places: set[int] = set()
+    for line in raw.splitlines():
+        match = _CLIENT_LINE.search(line)
+        if match:
+            try:
+                places.add(int(match.group(4)))
+            except ValueError:
+                continue
+    return places
+
+
+async def _auto_generate(bot: ScriptBot, session: dict) -> bool | None:
+    """Build + verify + deliver for a channel whose first client just arrived."""
+    channel_id = int(session.get("channel_id") or 0)
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            LOG.warning("auto-generate: cannot reach channel %s", channel_id)
+            return False
+    place_id = int(session.get("place_id") or 0)
+    model_filter = str(session.get("model_filter") or "")
+    feature = ""
+    for turn in session.get("turns", []) or []:
+        if turn.get("kind") == "generate" and turn.get("request"):
+            feature = str(turn.get("request"))
+            break
+    if not feature:
+        feature = "a useful script for this game"
+    try:
+        prog = await channel.send(view=v2_text("Working", "Executor joined — auto-building the script…"))
+    except discord.HTTPException:
+        LOG.warning("auto-generate: cannot post progress in channel %s", channel_id)
+        return False
+
+    _track_run(bot, f"gen:{place_id}", prog)
+
+    _stage = _progress_writer(prog)
+
+    try:
+        result = await bot.pipeline.generate(
+            str(place_id), feature, model=model_filter, verify=True,
+            max_attempts=bot.config.generate_attempts, on_stage=_stage,
+        )
+    except BusyRun:
+        await _safe_edit(prog, "Already running", "Another run for this game is in progress.")
+        return None  # another run owns this game; don't consume retry budget
+    except VerificationFailed as exc:
+        await _safe_edit(prog, "Verification failed", "Auto-build could not verify. Use Generate to retry.")
+        try:
+            await channel.send(view=failure_view("generate", exc.log))
+        except discord.HTTPException:
+            pass
+        return False
+    except Exception:
+        LOG.exception("auto-generate failed for place %s", place_id)
+        await _safe_edit(prog, "Failed", "Auto-build failed. Use Generate to retry.")
+        return False
+    finally:
+        _untrack_run(bot, f"gen:{place_id}")
+    updated = bot.store.append_turn(
+        channel_id, "generate", feature, result.script, result.verified,
+        result.attempts, result.provider, result.model_actual, result.verification,
+    )
+    bot.store.log_history({
+        "guild": session.get("guild_id"),
+        "channel": channel_id,
+        "game": result.game.name,
+        "place": result.game.place_id,
+        "kind": "generate",
+        "model": result.model_actual,
+        "provider": result.provider,
+        "verified": result.verified,
+        "attempts": result.attempts,
+        "auto": True,
+    })
+    try:
+        await post_script(channel, result, "generate", updated["current_version"])
+    except discord.HTTPException:
+        LOG.exception("auto-generate: delivery failed in channel %s", channel_id)
+        await _safe_edit(prog, "Delivery failed", "Script saved but file post failed.")
+        return False
+    await _safe_edit(prog, " Done ", f"Auto-built v{updated['current_version']}.")
+    return True
+
+
+@tasks.loop(minutes=2)
+async def _presence_tick(bot: ScriptBot) -> None:
+    """Auto-build once per game channel when its first executor arrives."""
+    try:
+        sessions = bot.store.list_sessions()
+    except Exception as exc:
+        LOG.warning("presence: cannot list sessions: %s", exc)
+        return
+    pending = [s for s in sessions if _should_autobuild(s)]
+    if not pending:
+        return
+    places = await _connected_places(bot)
+    if not places:
+        return
+    for session in pending:
+        try:
+            place_id = int(session.get("place_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if place_id not in places:
+            continue
+        channel_id = int(session.get("channel_id") or 0)
+        LOG.info("presence: first client in place %s, auto-building for channel %s", place_id, channel_id)
+        try:
+            ok = await _auto_generate(bot, session)
+        except Exception:
+            LOG.exception("presence: auto-generate crashed for channel %s", channel_id)
+            continue
+        if ok is None:
+            continue
+        if ok:
+            session["auto_built"] = True
+            session.pop("next_auto_attempt_at", None)
+        else:
+            failures = int(session.get("auto_failures") or 0) + 1
+            session["auto_failures"] = failures
+            if failures < 3:
+                delay = (15, 60)[failures - 1]
+                next_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=delay)
+                session["next_auto_attempt_at"] = next_at.isoformat()
+            else:
+                session["auto_built"] = True  # exhausted; manual Generate remains available
+        try:
+            bot.store.save_session(session)
+        except Exception as exc:
+            LOG.warning("presence: cannot save session %s: %s", channel_id, exc)
+            continue
+        if not ok:
+            LOG.info("presence: auto-build did not deliver for channel %s", channel_id)
+
+
+def v2_text(title: str, description: str, color: int = PINK) -> discord.ui.LayoutView:
+    """Components-V2 replacement for the old embed helper."""
+    box = discord.ui.Container(accent_colour=color)
+    # TextDisplay is capped at 4000 chars by Discord; cap the whole body so
+    # a long title plus description can never make the send/edit fail.
+    # Unicode emojis are swapped for the custom Ivory set when uploaded.
+    text = _fit_v2_text(_sub_emojis(f"## {title}\n{description}"))
+    box.add_item(discord.ui.TextDisplay(text))
+    view = discord.ui.LayoutView()
+    view.add_item(box)
+    return view
+
+
+def menu_markdown(pending: dict) -> str:
+    game = discord.utils.escape_markdown(str(pending.get("game") or "_not set_"))
+    feature = discord.utils.escape_markdown(str(pending.get("feature") or "_general utility_"))
+    return (
+        "Pick a game and the bot will build and load-check a Snowy script for it.\n\n"
+        f"**Game:** {game}\n"
+        f"**Feature:** {feature}\n\n"
+        "1. **Set game**   2. **Generate**"
+    )
+
+
+def _script_tabs(script: str, limit: int = 12) -> list[str]:
+    """Pull the tab names the script actually creates (Snowy win:Tab{Name=...})."""
+    tabs: list[str] = []
+    for match in re.finditer(r":Tab\s*\(", script):
+        chunk = script[match.end():match.end() + 250]
+        found = re.search(r'Name\s*=\s*"([^"]{1,40})"', chunk) or \
+            re.search(r'Title\s*=\s*"([^"]{1,40})"', chunk)
+        if found and found.group(1) not in tabs:
+            tabs.append(found.group(1))
+        if len(tabs) >= limit:
+            break
+    return tabs
+
+
+_THUMB_CACHE: dict[int, str | None] = {}
+
+
+async def _game_thumb(place_id: int) -> str | None:
+    """Official Roblox game icon URL for a place, cached; None on any failure."""
+    if place_id in _THUMB_CACHE:
+        return _THUMB_CACHE[place_id]
+    url: str | None = None
+    try:
+        import aiohttp
+
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=8)
+        ) as http:
+            async with http.get(
+                "https://thumbnails.roblox.com/v1/places/gameicons",
+                params={
+                    "placeIds": str(place_id),
+                    "size": "512x512",
+                    "format": "Png",
+                    "isCircular": "false",
+                },
+            ) as resp:
+                data = await resp.json(content_type=None)
+                items = (data or {}).get("data") or []
+                if items and items[0].get("state") == "Completed":
+                    url = items[0].get("imageUrl")
+    except Exception:
+        url = None
+    _THUMB_CACHE[place_id] = url
+    return url
+
+
+def result_view(
+    result: Result,
+    kind: str,
+    note: str = "",
+    thumb: str | None = None,
+    attachment: discord.File | None = None,
+) -> discord.ui.LayoutView:
+    """Premium delivery card: game header + thumbnail, features, checklist, stats."""
+    badge = "Load checked" if result.verified else "Unverified"
+    color = GREEN if result.verified else RED
+    game_name = discord.utils.escape_markdown(
+        str(result.game.name or result.game.label()))
+    lines = [
+        f"**{game_name}** · place `{result.game.place_id}`",
+    ]
+    if result.feature:
+        lines.append(
+            "**Requested:** "
+            + discord.utils.escape_markdown(result.feature)[:400])
+    tabs = _script_tabs(result.script)
+    if tabs:
+        lines.append(
+            "**UI tabs:** "
+            + " · ".join(discord.utils.escape_markdown(t) for t in tabs))
+    stats: list[str] = []
+    if result.model_actual:
+        stats.append(f"model `{result.model_actual}`")
+    if result.attempts:
+        stats.append(f"{result.attempts} attempt" + ("s" if result.attempts != 1 else ""))
+    if result.elapsed_seconds:
+        stats.append(f"took {_fmt_elapsed(result.elapsed_seconds)}")
+    if result.provider:
+        stats.append(f"via {result.provider}")
+    if result.client_name:
+        stats.append(f"client `{result.client_name}`")
+    if stats:
+        lines.append(" · ".join(stats))
+    if note:
+        lines.append(note)
+    if result.warnings:
+        lines.append(f"{emo('ivory_warn')} " + "; ".join(result.warnings)[:300])
+    main = _fit_v2_text(_sub_emojis("\n".join(lines)))
+
+    checklist = ""
+    if result.verification:
+        marks = [f"{emo('ivory_check')} {line[:150]}" for line in result.verification[-8:]]
+        checklist = _fit_v2_text(_sub_emojis("\n".join(marks)))
+
+    container = discord.ui.Container(accent_colour=color)
+    if thumb:
+        section = discord.ui.Section(accessory=discord.ui.Thumbnail(thumb))
+        section.add_item(discord.ui.TextDisplay(main))
+        container.add_item(section)
+    else:
+        container.add_item(discord.ui.TextDisplay(main))
+    if checklist:
+        container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.TextDisplay(checklist))
+    container.add_item(discord.ui.Separator())
+    container.add_item(discord.ui.TextDisplay(_fit_v2_text(_sub_emojis(
+        f"{emo('ivory_party')} **{badge}** · delivered by ScriptBot"))))
+    view = discord.ui.LayoutView()
+    view.add_item(container)
+    if attachment is not None:
+        # Discord silently drops unreferenced attachments on Components-V2
+        # messages, so the .lua must be referenced by a File component to be
+        # uploaded and rendered inside the card.
+        view.add_item(discord.ui.File(attachment))
+    return view
+
+
+_FAILURE_HINTS = {
+    "generate": "Press **Generate** again — every retry feeds the errors back to the model. If it keeps failing, ask for fewer features at once.",
+    "fix": "Try **Fix** again with a more specific problem description.",
+    "update": "Try **Update** again, or ask for a smaller change so the model can keep the rest intact.",
+    "reverify": "Make sure the game client is running and connected, then press **Re-verify**.",
+    "re-verify": "Make sure the game client is running and connected, then press **Re-verify**.",
+}
+
+
+def failure_view(kind: str, log: list[str]) -> discord.ui.LayoutView:
+    lines = [
+        f"{emo('ivory_error')} The live check did not pass, so no script was delivered.",
+        "",
+    ]
+    body = "\n".join(str(line)[:200] for line in log[-16:])
+    if len(body) > 1500:
+        # keep the newest errors: drop from the front, never the tail
+        body = "…" + body[-1500:]
+    if body:
+        lines.append(f"```\n{body}\n```")
+    lines.append("")
+    lines.append(f"{emo('ivory_q')} **Next step:** "
+                 + _FAILURE_HINTS.get(kind, "Try again; if it keeps failing, check the bot logs."))
+    return v2_text(f"Failed - {kind}", "\n".join(lines)[:4000], RED)
+
+
+async def post_script(target, result: Result, kind: str, version: int = 1) -> None:
+    """Write the script to disk on the host, then attach that file."""
+    lines = result.script.count("\n") + 1
+    store_obj = getattr(target, "store", None) or _ACTIVE_STORE
+    path = None
+    if store_obj is not None:
+        try:
+            path = store_obj.export_script(
+                result.game.name or f"place_{result.game.place_id}",
+                result.game.place_id,
+                version,
+                result.script,
+            )
+        except OSError:
+            LOG.warning("could not export script to disk")
+    filename = (
+        os.path.basename(path) if path else f"{result.game.place_id}_v{version}.lua"
+    )
+    attachment = (
+        discord.File(path, filename=filename)
+        if path
+        else discord.File(_io_bytes(result.script), filename=filename)
+    )
+    thumb = None
+    try:
+        thumb = await _game_thumb(int(result.game.place_id))
+    except (TypeError, ValueError):
+        thumb = None
+    # Discord rejects `content` on Components-V2 messages, so the caption
+    # lives inside the card instead.
+    await target.send(
+        view=result_view(
+            result, kind, f"**File:** `{filename}` · {lines} lines", thumb=thumb,
+            attachment=attachment),
+        file=attachment,
+    )
+    if result.reasoning:
+        try:
+            await target.send(
+                view=v2_text("Model reasoning", result.reasoning[:1200])
+            )
+        except discord.HTTPException:
+            LOG.warning("reasoning post failed")
+
+
+async def _safe_edit(message, title: str, description: str) -> None:
+    """Edit an in-channel progress message; never raises."""
+    try:
+        await message.edit(view=v2_text(title, description[:4000]))
+    except discord.HTTPException:
+        LOG.warning("progress edit failed")
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    """Compact human elapsed time: 42s / 3m 05s / 1h 04m."""
+    total = int(max(0.0, seconds))
+    if total < 60:
+        return f"{total}s"
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m {secs:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+_ATTEMPT_RE = re.compile(r"attempt (\d+) of (\d+)")
+
+
+def _tidy_stream(text: str) -> str:
+    """Collapse a streaming code-tail update into one tidy line."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    phase = next((ln.lstrip("✨ ").strip() for ln in lines if not ln.startswith("```")), "writing code")
+    phase = phase.rstrip("…").strip() or "writing code"
+    tail = next(
+        (ln.replace("`", "'") for ln in reversed(lines) if not ln.startswith("```")), "")
+    if tail:
+        return f"✨ {phase} · `{tail[:80]}`"
+    return f"✨ {phase}"
+
+
+def _progress_body(history: list[str], elapsed: float, attempt: str, keep: int = 6) -> str:
+    """Render the live progress card body: status line + recent stages."""
+    bits = [f"⏱ {_fmt_elapsed(elapsed)}"]
+    if attempt:
+        bits.append(f"attempt {attempt}")
+    body = " · ".join(bits) + "\n" + "\n".join(history[-keep:])
+    return body
+
+
+def _progress_writer(message, title: str = "Working", keep: int = 6):
+    """Stage writer that keeps recent stages visible instead of overwriting.
+
+    The card shows a live elapsed clock and the current attempt counter.
+    Streaming code-tail updates (✨ …) collapse into a single tidy line in a
+    single history slot so a long generation never floods the stages.
+    """
+    import time as _time
+
+    history: list[str] = []
+    started = _time.monotonic()
+    attempt = [""]
+
+    async def write(text: str) -> None:
+        stripped = text.strip()
+        if not stripped:
+            return
+        found = _ATTEMPT_RE.search(stripped)
+        if found:
+            attempt[0] = f"{found.group(1)}/{found.group(2)}"
+        streaming = stripped.startswith("✨")
+        if streaming:
+            tidied = _tidy_stream(stripped)
+            if history and history[-1].startswith("✨"):
+                history[-1] = tidied
+            else:
+                history.append(tidied)
+        elif not history or history[-1] != stripped:
+            history.append(stripped)
+        body = _progress_body(history, _time.monotonic() - started, attempt[0], keep)
+        await _safe_edit(message, title, body)
+
+    return write
+
+
+_run_started: dict[str, float] = {}
+
+
+def _track_run(bot: ScriptBot, key: str, message=None) -> None:
+    """Register the current task as the stoppable run for key.
+
+    Never clobbers a live foreign entry: if another task still owns this key,
+    its run stays stoppable (the caller will get BusyRun from the pipeline).
+    """
+    import time
+
+    now = time.monotonic()
+    if len(_run_started) > 500:
+        _run_started.clear()
+    try:
+        current = asyncio.current_task()
+    except RuntimeError:
+        current = None
+    if current is None:
+        return
+    entry = bot._runs.get(key)
+    if entry is not None and not entry[0].done() and entry[0] is not current:
+        return  # another live run owns this key
+    bot._runs[key] = (current, message)
+    _run_started[key] = now
+
+
+def _untrack_run(bot: ScriptBot, key: str | None) -> None:
+    """Remove this task's registration for key; never removes another task's run."""
+    if not key:
+        return
+    try:
+        current = asyncio.current_task()
+    except RuntimeError:
+        current = None
+    entry = bot._runs.get(key)
+    if entry is not None and current is not None and entry[0] is not current:
+        return
+    bot._runs.pop(key, None)
+    _run_started.pop(key, None)
+
+
+async def _stop_run(bot: ScriptBot, key: str) -> bool:
+    """Cancel a tracked run and mark its message stopped. Returns True if one ran."""
+    entry = bot._runs.get(key)
+    if entry is None:
+        return False
+    task, message = entry
+    if task.done():
+        bot._runs.pop(key, None)
+        _run_started.pop(key, None)
+        return False
+    task.cancel()
+    if message is not None:
+        try:
+            await message.edit(
+                view=v2_text(" Stopped", "Stopped by operator. Safe to start again.")
+            )
+        except discord.HTTPException:
+            pass
+    bot._runs.pop(key, None)
+    _run_started.pop(key, None)
+    return True
+
+
+def _io_bytes(text: str):
+    import io
+
+    return io.BytesIO(text.encode("utf-8"))
+
+
+class GameModal(discord.ui.Modal, title="Pick a game"):
+    def __init__(self, bot: ScriptBot) -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+        self.game_input = discord.ui.TextInput(
+            label="Game link, place id, or name",
+            placeholder="https://www.roblox.com/games/… or Break and Steal an Egg",
+            required=True,
+            max_length=300,
+        )
+        self.feature_input = discord.ui.TextInput(
+            label="What should it do? (optional)",
+            placeholder="auto farm eggs, auto buy, speed hub…",
+            style=discord.TextStyle.paragraph,
+            required=False,
+            max_length=1000,
+        )
+        self.add_item(self.game_input)
+        self.add_item(self.feature_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        pending = self.bot.pending.setdefault(interaction.user.id, {})
+        pending["game"] = str(self.game_input.value).strip()
+        pending["feature"] = str(self.feature_input.value or "").strip()
+        await interaction.response.edit_message(view=MenuView(self.bot, pending))
+
+
+class MenuView(discord.ui.LayoutView):
+    """Components-V2 menu: text + buttons + model select in one container."""
+
+    def __init__(self, bot: ScriptBot, pending: dict) -> None:
+        super().__init__(timeout=600)
+        self.bot = bot
+        box = discord.ui.Container(accent_colour=PINK)
+        box.add_item(
+            discord.ui.TextDisplay(f"## Script menu\n{menu_markdown(pending)}")
+        )
+        row = discord.ui.ActionRow()
+        set_btn = discord.ui.Button(
+            label="Set game",
+            style=discord.ButtonStyle.primary,
+            custom_id="scriptbot:setgame",
+        )
+        set_btn.callback = self._on_set_game
+        gen_btn = discord.ui.Button(
+            label="Generate",
+            style=discord.ButtonStyle.success,
+            custom_id="scriptbot:generate",
+        )
+        gen_btn.callback = self._on_generate
+        row.add_item(set_btn)
+        row.add_item(gen_btn)
+        box.add_item(row)
+        self.add_item(box)
+
+    async def _on_set_game(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(GameModal(self.bot))
+
+    async def _on_generate(self, interaction: discord.Interaction) -> None:
+        bot = self.bot
+        pending = bot.pending.get(interaction.user.id, {})
+        query = (pending.get("game") or "").strip()
+        if not query:
+            await interaction.response.send_message(
+                view=v2_text("Game not set", "Set a game first with **Set game**."),
+                ephemeral=True,
+            )
+            return
+        feature = (pending.get("feature") or "").strip()
+        model_filter = (pending.get("model_filter") or "").strip()
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        follow = interaction.followup
+        try:
+            import roblox
+
+            async with roblox.make_session() as http:
+                ref = await roblox.resolve(http, query)
+        except Exception as exc:
+            await follow.send(
+                view=v2_text(
+                    "Could not resolve that game",
+                    f"```{exc}```"[:1500]
+                    + "\nTip: paste the Roblox game link or place ID instead of the name.",
+                    RED,
+                ),
+                ephemeral=True,
+            )
+            return
+        guild = interaction.guild
+        if guild is None:
+            await follow.send(
+                view=v2_text("Server only", "Channel creation needs a server. Run /menu in a server.", RED),
+                ephemeral=True,
+            )
+            return
+        slug = store.channel_slug(ref.name, ref.place_id)
+        channel = next(
+            (candidate for candidate in guild.text_channels
+             if (existing := bot.store.load_session(candidate.id))
+             and existing.get("guild_id") == guild.id
+             and existing.get("place_id") == ref.place_id),
+            None,
+        )
+        try:
+            if channel is None:
+                channel = await guild.create_text_channel(
+                    slug,
+                    topic=f"{ref.label()} | place {ref.place_id} | Snowy scripts"[:1024],
+                )
+        except discord.Forbidden:
+            await follow.send(
+                view=v2_text(
+                    "Missing permission",
+                    "I need **Manage Channels** to create the game channel.",
+                    RED,
+                ),
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException:
+            LOG.exception("could not create game channel for %s", ref.place_id)
+            await follow.send(
+                view=v2_text("Channel failed", "I could not create the game channel. Try again shortly.", RED),
+                ephemeral=True,
+            )
+            return
+        session = bot.store.load_session(channel.id)
+        if session is None or session.get("place_id") != ref.place_id:
+            session = store.new_session(
+                guild.id,
+                channel.id,
+                ref.name or ref.label(),
+                ref.place_id,
+                ref.universe_id,
+                model_filter,
+            )
+            session["channel_name"] = channel.name
+            bot.store.save_session(session)
+        else:
+            session["model_filter"] = model_filter
+            bot.store.save_session(session)
+        try:
+            menu_message = await channel.send(
+                view=ChannelMenuView(
+                    bot,
+                    f"{ref.name or 'Game menu'}",
+                    f"Place `{ref.place_id}`\n"
+                    "Choose an action.",
+                ),
+            )
+        except discord.HTTPException:
+            LOG.exception("could not post game menu to channel %s", channel.id)
+            await follow.send(
+                view=v2_text("Channel failed", "I could not post in the game channel. Check my Send Messages permission.", RED),
+                ephemeral=True,
+            )
+            return
+        session["menu_message_id"] = menu_message.id
+        bot.store.save_session(session)
+        # Only an explicit game pick changes the phone's desired destination.
+        # A background session update must not redirect JoinKeeper.
+        try:
+            bot.store.select_game(session)
+        except (OSError, ValueError):
+            LOG.exception("could not publish selected game to panel")
+        try:
+            prog = await channel.send(view=v2_text("Working", "Warming up…"))
+        except discord.HTTPException:
+            LOG.exception("could not post progress to channel %s", channel.id)
+            await follow.send(
+                view=v2_text("Channel failed", "I could not post progress in the game channel. Check my Send Messages permission.", RED),
+                ephemeral=True,
+            )
+            return
+
+        _track_run(bot, f"gen:{ref.place_id}", prog)
+
+        _stage = _progress_writer(prog)
+
+        try:
+            result = await bot.pipeline.generate(
+                str(ref.place_id), feature, model=model_filter, verify=True,
+                max_attempts=bot.config.generate_attempts, on_stage=_stage,
+            )
+        except BusyRun:
+            await _safe_edit(prog, "Already running", "Another run for this game is in progress.")
+            await follow.send(
+                view=v2_text("Already running", "A run for this game is already in progress."),
+                ephemeral=True,
+            )
+            return
+        except asyncio.CancelledError:
+            await _safe_edit(prog, " Stopped", "Stopped by operator. Safe to start again.")
+            return
+        except VerificationFailed as exc:
+            await _safe_edit(prog, "Verification failed", "The script did not pass the live check.")
+            try:
+                await channel.send(view=failure_view("generate", exc.log))
+            except discord.HTTPException:
+                pass
+            return
+        except Exception:
+            LOG.exception("generation failed")
+            await _safe_edit(prog, "Failed", "Generation failed. Check the bot logs for details.")
+            return
+        finally:
+            _untrack_run(bot, f"gen:{ref.place_id}")
+        session = bot.store.append_turn(
+            channel.id,
+            "generate",
+            feature or query,
+            result.script,
+            result.verified,
+            result.attempts,
+            result.provider,
+            result.model_actual,
+            result.verification,
+        )
+        bot.store.log_history(
+            {
+                "guild": guild.id,
+                "channel": channel.id,
+                "game": result.game.name,
+                "place": result.game.place_id,
+                "kind": "generate",
+                "model": result.model_actual,
+                "provider": result.provider,
+                "verified": result.verified,
+                "attempts": result.attempts,
+            }
+        )
+        try:
+            await post_script(channel, result, "generate", session["current_version"])
+        except discord.HTTPException:
+            LOG.exception("could not deliver generated script to channel %s", channel.id)
+            await _safe_edit(prog, "Delivery failed", "I saved the script, but could not post the file. Check my channel permissions.")
+            return
+        await _safe_edit(
+            prog, " Done ",
+            f"{emo('ivory_check')} Script v{session['current_version']} delivered below.")
+
+
+class DetailModal(discord.ui.Modal):
+    def __init__(self, bot: ScriptBot, kind: str, title: str, placeholder: str) -> None:
+        super().__init__(title=title, timeout=300)
+        self.bot = bot
+        self.kind = kind
+        self.details = discord.ui.TextInput(
+            label="Details",
+            placeholder=placeholder,
+            style=discord.TextStyle.paragraph,
+            required=kind != "rewrite",
+            max_length=2000,
+        )
+        self.add_item(self.details)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        bot = self.bot
+        channel = interaction.channel
+        if channel is None:
+            await interaction.response.send_message(
+                view=v2_text("Wrong channel", "Run this inside a game channel.", RED),
+                ephemeral=True,
+            )
+            return
+        session = bot.store.load_session(channel.id)
+        if session is None:
+            await interaction.response.send_message(
+                view=v2_text("No session here", "Use /menu to start one.", RED),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(thinking=True)
+        try:
+            prog = await channel.send(view=v2_text("Working", f"{self.kind} in progress…"))
+        except (discord.HTTPException, AttributeError):
+            LOG.warning("progress post failed in channel %s", getattr(channel, "id", "?"))
+            prog = None
+
+        _stage = _progress_writer(prog) if prog is not None else None
+
+        current = bot.store.get_script(channel.id)
+        if not current:
+            await interaction.followup.send(
+                view=v2_text("Nothing to work with", "Generate a script first.", RED)
+            )
+            return
+        import roblox
+
+        ref = roblox.GameRef(
+            place_id=int(session.get("place_id") or 0),
+            universe_id=session.get("universe_id"),
+            name=str(session.get("game") or ""),
+        )
+
+        _track_run(bot, f"rev:{ref.place_id}", prog)
+        model_filter = str(session.get("model_filter") or "")
+        details = str(self.details.value or "").strip()
+        try:
+            if self.kind == "fix":
+                result = await bot.pipeline.fix(ref, current, details, model=model_filter, max_attempts=bot.config.revise_attempts, on_stage=_stage)
+            elif self.kind == "update":
+                result = await bot.pipeline.update(ref, current, details, model=model_filter, max_attempts=bot.config.revise_attempts, on_stage=_stage)
+            else:
+                original = next(
+                    (str(turn.get("request") or "") for turn in session.get("turns", [])
+                     if turn.get("kind") == "generate"),
+                    "",
+                )
+                fresh = details or original or "a useful script for this game"
+                result = await bot.pipeline.generate(
+                    str(ref.place_id), fresh, model=model_filter, verify=True,
+                    max_attempts=bot.config.generate_attempts, on_stage=_stage,
+                )
+        except asyncio.CancelledError:
+            if prog is not None:
+                await _safe_edit(prog, " Stopped", "Stopped by operator. Safe to start again.")
+            return
+        except BusyRun:
+            if prog is not None:
+                await _safe_edit(prog, "Already running", "Another run for this game is in progress.")
+            await interaction.followup.send(
+                view=v2_text("Already running", "A run for this game is already in progress."),
+                ephemeral=True,
+            )
+            return
+        except VerificationFailed as exc:
+            if prog is not None:
+                await _safe_edit(prog, "Verification failed", "The script did not pass the live check.")
+            await interaction.followup.send(view=failure_view(self.kind, exc.log))
+            return
+        except Exception:
+            LOG.exception("%s failed", self.kind)
+            if prog is not None:
+                await _safe_edit(prog, "Failed", "The request failed. Check the bot logs for details.")
+            await interaction.followup.send(
+                view=v2_text("Failed", "The request failed. Check the bot logs for details.", RED)
+            )
+            return
+        finally:
+            _untrack_run(bot, f"rev:{ref.place_id}")
+        session = bot.store.append_turn(
+            channel.id,
+            self.kind,
+            details,
+            result.script,
+            result.verified,
+            result.attempts,
+            result.provider,
+            result.model_actual,
+            result.verification,
+        )
+        bot.store.log_history(
+            {
+                "guild": getattr(channel, "guild", None) and channel.guild.id,
+                "channel": channel.id,
+                "game": result.game.name,
+                "place": result.game.place_id,
+                "kind": self.kind,
+                "model": result.model_actual,
+                "provider": result.provider,
+                "verified": result.verified,
+                "attempts": result.attempts,
+            }
+        )
+        try:
+            await post_script(interaction.followup, result, self.kind, session["current_version"])
+        except discord.HTTPException:
+            LOG.exception("could not deliver %s script in channel %s", self.kind, channel.id)
+            await interaction.followup.send(view=v2_text(
+                "Delivery failed", "The version was saved, but I could not attach the file here.", RED
+            ))
+            return
+        if prog is not None:
+            await _safe_edit(prog, " Done ", f"{self.kind} v{session['current_version']} posted.")
+
+
+class ChannelMenuView(discord.ui.LayoutView):
+    """Components-V2 persistent channel menu: one row of action buttons."""
+
+    def __init__(
+        self,
+        bot: ScriptBot,
+        title: str = "Game menu",
+        description: str = "Choose an action.",
+    ) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        row = discord.ui.ActionRow()
+        for label, style, custom_id, handler in (
+            ("Fix", discord.ButtonStyle.primary, "scriptbot:fix", self.fix),
+            ("Update", discord.ButtonStyle.secondary, "scriptbot:update", self.update),
+            ("Rewrite", discord.ButtonStyle.secondary, "scriptbot:rewrite", self.rewrite),
+            ("Re-verify", discord.ButtonStyle.success, "scriptbot:reverify", self.reverify),
+            ("Info", discord.ButtonStyle.secondary, "scriptbot:info", self.info),
+        ):
+            button = discord.ui.Button(label=label, style=style, custom_id=custom_id)
+            button.callback = handler
+            row.add_item(button)
+        stop_row = discord.ui.ActionRow()
+        stop_button = discord.ui.Button(
+            label="Stop",
+            style=discord.ButtonStyle.danger,
+            custom_id="scriptbot:stop",
+        )
+        stop_button.callback = self.stop
+        stop_row.add_item(stop_button)
+        box = discord.ui.Container(accent_colour=PINK)
+        box.add_item(
+            discord.ui.TextDisplay(f"## {title}\n{description}\n-# {FOOTER}")
+        )
+        box.add_item(row)
+        box.add_item(stop_row)
+        self.add_item(box)
+
+    async def stop(self, interaction: discord.Interaction) -> None:
+        channel = interaction.channel
+        session = self.bot.store.load_session(channel.id) if channel else None
+        if session is None:
+            await interaction.response.send_message(
+                view=v2_text("No session here", "Use /menu to start one.", RED),
+                ephemeral=True,
+            )
+            return
+        place_id = int(session.get("place_id") or 0)
+        stopped = False
+        for key in (f"gen:{place_id}", f"rev:{place_id}"):
+            if await _stop_run(self.bot, key):
+                stopped = True
+        self.bot.pipeline._run_locks.pop(f"gen:{place_id}", None)
+        self.bot.pipeline._run_locks.pop(f"rev:{place_id}", None)
+        if stopped:
+            await interaction.response.send_message(
+                view=v2_text(" Stopped", "Cancelled the running job."),
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                view=v2_text("Nothing running", "No active job here."),
+                ephemeral=True,
+            )
+
+    async def fix(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            DetailModal(
+                self.bot,
+                "fix",
+                "Describe the problem",
+                "What's broken? Paste the error or describe it…",
+            )
+        )
+
+    async def update(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            DetailModal(
+                self.bot,
+                "update",
+                "Describe the update",
+                "What should change or be added?…",
+            )
+        )
+
+    async def rewrite(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            DetailModal(
+                self.bot,
+                "rewrite",
+                "Rewrite the script",
+                "New direction? Leave blank to rebuild as-is…",
+            )
+        )
+
+    async def reverify(self, interaction: discord.Interaction) -> None:
+        bot = self.bot
+        channel = interaction.channel
+        if channel is None:
+            return
+        session = bot.store.load_session(channel.id)
+        if session is None:
+            await interaction.response.send_message(
+                view=v2_text("No session here", "Use /menu to start one.", RED),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(thinking=True)
+        try:
+            prog = await channel.send(view=v2_text("Working", "Re-verifying…"))
+        except (discord.HTTPException, AttributeError):
+            LOG.warning("progress post failed in channel %s", getattr(channel, "id", "?"))
+            prog = None
+
+        async def _stage(text: str) -> None:
+            if prog is not None:
+                await _safe_edit(prog, "Working", text)
+
+        current = bot.store.get_script(channel.id)
+        if not current:
+            await interaction.followup.send(
+                view=v2_text("Nothing to verify", "Generate a script first.", RED)
+            )
+            return
+        import roblox
+
+        ref = roblox.GameRef(
+            place_id=int(session.get("place_id") or 0),
+            universe_id=session.get("universe_id"),
+            name=str(session.get("game") or ""),
+        )
+
+        _track_run(bot, f"rev:{ref.place_id}", prog)
+        try:
+            result = await bot.pipeline.reverify(ref, current, on_stage=_stage)
+        except asyncio.CancelledError:
+            if prog is not None:
+                await _safe_edit(prog, " Stopped", "Stopped by operator. Safe to start again.")
+            return
+        except BusyRun:
+            if prog is not None:
+                await _safe_edit(prog, "Already running", "Another run for this game is in progress.")
+            await interaction.followup.send(
+                view=v2_text("Already running", "A run for this game is already in progress."),
+                ephemeral=True,
+            )
+            return
+        except VerificationFailed as exc:
+            if prog is not None:
+                await _safe_edit(prog, "Verification failed", "The script did not pass the live check.")
+            await interaction.followup.send(view=failure_view("re-verify", exc.log))
+            return
+        except Exception:
+            LOG.exception("re-verification failed")
+            if prog is not None:
+                await _safe_edit(prog, "Failed", "The check failed. Check the bot logs for details.")
+            await interaction.followup.send(
+                view=v2_text("Failed", "The check failed. Check the bot logs for details.", RED)
+            )
+            return
+        finally:
+            _untrack_run(bot, f"rev:{ref.place_id}")
+        try:
+            await post_script(interaction.followup, result, "re-verify", int(session.get("current_version") or 1))
+        except discord.HTTPException:
+            LOG.exception("could not deliver re-verified script in channel %s", channel.id)
+            await interaction.followup.send(view=v2_text(
+                "Delivery failed", "I could not attach the script file here.", RED
+            ))
+            return
+        if prog is not None:
+            await _safe_edit(prog, " Done ", "Re-verified and posted below ")
+
+    async def info(self, interaction: discord.Interaction) -> None:
+        channel = interaction.channel
+        session = self.bot.store.load_session(channel.id) if channel else None
+        if not session:
+            await interaction.response.send_message(
+                view=v2_text("No session here", "Use /menu to start one.", RED),
+                ephemeral=True,
+            )
+            return
+        turns = session.get("turns", [])
+        lines = [
+            f" **Game:** {session.get('game')} (`{session.get('place_id')}`)",
+            f" **Model:** {session.get('model_actual') or session.get('model_filter') or 'default'}",
+            f" **Versions:** {session.get('current_version', 0)}",
+        ]
+        for turn in turns[-8:]:
+            mark = "✅" if turn.get("verified") else "⚠️"
+            lines.append(
+                f"{mark} v{turn.get('n')} · {turn.get('kind')} · "
+                f"{str(turn.get('request') or '')[:80]}"
+            )
+        await interaction.response.send_message(
+            view=v2_text(" Session memory ", "\n".join(lines)[:4000]), ephemeral=True
+        )
+
+
+_DASH_INTERVAL = 30
+_DASH_TASKS: dict[int, asyncio.Task] = {}
+
+
+def dash_texts(
+    client_line: str, stats: list[str], live: bool
+) -> tuple[str, str, int]:
+    """(header, body, colour) for the dashboard card."""
+    match = re.search(r"\|\s*([^|@]+?)\s*@\s*([^(]+)", client_line or "")
+    if match:
+        who = discord.utils.escape_markdown(match.group(1).strip())
+        gname = discord.utils.escape_markdown(match.group(2).strip())
+        match_txt = f"\U0001f7e2 **{who}** — in game ({gname})"
+    else:
+        match_txt = "\u26aa No client connected to this game"
+    stats_txt = "\n".join(stats[:12]) if stats else "_waiting for a client\u2026_"
+    header = (
+        "## Dashboard\n"
+        "Click **Start** to go live — the card then refreshes with real "
+        "leaderstats every 30s.\n"
+        "-# You need the script executed on the selected account"
+    )
+    body = f"**Match Info**\n{match_txt}\n\n**Stats**\n{stats_txt}"
+    return header, body, GREEN if live else PINK
+
+
+class DashboardView(discord.ui.LayoutView):
+    """Dashboard card with Start/Stop/Delete; one instance per message."""
+
+    def __init__(
+        self,
+        bot: "ScriptBot",
+        session: dict,
+        user_name: str,
+        client_line: str = "",
+        stats: list[str] | None = None,
+        thumb: str | None = None,
+        live: bool = False,
+    ):
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.session = session
+        self.user_name = user_name
+        self.thumb = thumb
+        self._client_line = client_line
+        self._stats = stats or []
+        header, body, color = dash_texts(client_line, self._stats, live)
+        box = discord.ui.Container(accent_colour=color)
+        box.add_item(discord.ui.TextDisplay(
+            _fit_v2_text(_sub_emojis(header))))
+        text_item = discord.ui.TextDisplay(_fit_v2_text(_sub_emojis(body)))
+        if thumb:
+            try:
+                section = discord.ui.Section(
+                    accessory=discord.ui.Thumbnail(media=thumb))
+                section.add_item(text_item)
+                box.add_item(section)
+            except (TypeError, ValueError):
+                box.add_item(text_item)
+        else:
+            box.add_item(text_item)
+        stamp = datetime.datetime.now().strftime("%d/%m/%Y %H:%M")
+        box.add_item(discord.ui.TextDisplay(
+            f"-# Sent by @{user_name} \u2022 {stamp}"))
+        row = discord.ui.ActionRow()
+        for label, style, custom_id, handler in (
+            ("START", discord.ButtonStyle.success,
+             "scriptbot:dash_start", self.start),
+            ("STOP", discord.ButtonStyle.primary,
+             "scriptbot:dash_stop", self.stop),
+            ("DELETE", discord.ButtonStyle.danger,
+             "scriptbot:dash_delete", self.delete),
+        ):
+            button = discord.ui.Button(
+                label=label, style=style, custom_id=custom_id)
+            button.callback = handler
+            row.add_item(button)
+        box.add_item(row)
+        self.add_item(box)
+
+    def refresh(
+        self, client_line: str, stats: list[str], live: bool
+    ) -> "DashboardView":
+        """Fresh view instance for a message edit (rebinds the buttons)."""
+        return DashboardView(
+            self.bot, self.session, self.user_name,
+            client_line, stats, self.thumb, live,
+        )
+
+    def _cancel_task(self, message) -> bool:
+        task = _DASH_TASKS.get(message.id) if message else None
+        if task and not task.done():
+            task.cancel()
+            _DASH_TASKS.pop(message.id, None)
+            return True
+        return False
+
+    async def start(self, interaction: discord.Interaction) -> None:
+        message = interaction.message
+        if message and message.id in _DASH_TASKS and not _DASH_TASKS[message.id].done():
+            await interaction.response.send_message(
+                view=v2_text("Already live",
+                             "This dashboard is already updating.", GREEN),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer()
+        place = int(self.session.get("place_id") or 0)
+        try:
+            client_line, stats = await self.bot.pipeline.dash_snapshot(place)
+        except Exception:
+            client_line, stats = "", []
+        if message is None:
+            return
+        try:
+            await message.edit(
+                view=self.refresh(client_line, stats, live=True))
+        except discord.HTTPException:
+            return
+        task = self.bot.loop.create_task(
+            _dash_loop(self.bot, message, self, client_line, stats))
+        _DASH_TASKS[message.id] = task
+
+    async def stop(self, interaction: discord.Interaction) -> None:
+        message = interaction.message
+        was_live = self._cancel_task(message)
+        await interaction.response.defer()
+        if message is not None:
+            try:
+                await message.edit(
+                    view=self.refresh(self._client_line, self._stats,
+                                      live=False))
+            except discord.HTTPException:
+                pass
+        try:
+            await interaction.followup.send(
+                view=v2_text(
+                    "Stopped" if was_live else "Not live",
+                    "Live updates stopped." if was_live
+                    else "This dashboard was not running.",
+                    GREEN if was_live else PINK),
+                ephemeral=True,
+            )
+        except discord.HTTPException:
+            pass
+
+    async def delete(self, interaction: discord.Interaction) -> None:
+        message = interaction.message
+        self._cancel_task(message)
+        await interaction.response.defer()
+        if message is not None:
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
+
+
+async def _dash_loop(
+    bot: "ScriptBot",
+    message,
+    view: DashboardView,
+    client_line: str,
+    stats: list[str],
+) -> None:
+    """Refresh a dashboard card with live stats every _DASH_INTERVAL seconds."""
+    place = int(view.session.get("place_id") or 0)
+    try:
+        while True:
+            await asyncio.sleep(_DASH_INTERVAL)
+            try:
+                client_line, stats = await bot.pipeline.dash_snapshot(place)
+            except Exception:
+                continue
+            try:
+                await message.edit(
+                    view=view.refresh(client_line, stats, live=True))
+            except discord.HTTPException:
+                return
+    except asyncio.CancelledError:
+        pass
+
+
+def build_bot(config: Config) -> ScriptBot:
+    bot = ScriptBot(config)
+
+    @bot.hybrid_command(
+        name="menu",
+        description=" Open the script menu: pick a game + model, generate into its own channel.",
+    )
+    async def menu(ctx: commands.Context) -> None:
+        pending = bot.pending.setdefault(ctx.author.id, {})
+        # Public on purpose: everyone in the channel shares the menu.
+        await ctx.send(view=MenuView(bot, pending), ephemeral=False)
+
+    @bot.hybrid_command(
+        name="dashboard",
+        description="Live dashboard for this channel's game: stats + Start/Stop/Delete.",
+    )
+    async def dashboard(ctx: commands.Context) -> None:
+        channel = ctx.channel
+        session = bot.store.load_session(channel.id) if channel else None
+        if not session:
+            await ctx.send(
+                view=v2_text("No session here", "Use /menu to start one.", RED),
+                ephemeral=True,
+            )
+            return
+        place = int(session.get("place_id") or 0)
+        if not place:
+            await ctx.send(
+                view=v2_text("No game set", "Set a game first via /menu.", RED),
+                ephemeral=True,
+            )
+            return
+        try:
+            client_line, stats = await bot.pipeline.dash_snapshot(place)
+        except Exception:
+            client_line, stats = "", []
+        thumb = None
+        try:
+            thumb = await _game_thumb(place)
+        except Exception:
+            thumb = None
+        try:
+            await ctx.send(view=DashboardView(
+                bot, session, str(ctx.author.display_name),
+                client_line, stats, thumb))
+        except discord.HTTPException as exc:
+            LOG.warning("dashboard post failed: %s", exc)
+
+    @bot.hybrid_command(
+        name="test",
+        description="Preview ScriptBot cards, colors and custom emojis",
+    )
+    async def test_preview(ctx: commands.Context) -> None:
+        """Preview of the Components V2 card styles and the custom emoji set."""
+        lines = [
+            "## ScriptBot \u2014 Preview",
+            "",
+            f"{emo('ivory_load')} **Working** \u2014 pink card, live status lines",
+            f"{emo('ivory_check')} **Verified** \u2014 green card, load-checked scripts",
+            f"{emo('ivory_warn')} **Unverified** \u2014 amber accents on warnings",
+            f"{emo('ivory_error')} **Failed** \u2014 red card, failed runs",
+            "",
+            "**Custom emoji set:**",
+            " ".join(emo(name) for name in EMOJI_UNI_MAP),
+            "",
+            f"-# {FOOTER or 'Everything the bot posts uses these cards.'}",
+        ]
+        box = discord.ui.Container(accent_colour=PINK)
+        box.add_item(discord.ui.TextDisplay(_fit_v2_text("\n".join(lines))))
+        sample = discord.ui.Button(
+            label="Sample Button", style=discord.ButtonStyle.secondary,
+            emoji=emo_button("ivory_game"), disabled=True)
+        box.add_item(discord.ui.ActionRow(sample))
+        view = discord.ui.LayoutView()
+        view.add_item(box)
+        try:
+            await ctx.send(view=view)
+        except Exception as exc:
+            LOG.warning("/test preview send failed: %s", exc)
+
+    @bot.hybrid_command(
+        name="script",
+        description="Generate a verified Snowy Luau script for a Roblox game.",
+    )
+    @app_commands.describe(
+        query="Roblox game link, place id, or game name",
+        feature="What the script should do (optional)",
+        model="Model filter, e.g. Opus, Sonnet, DeepSeek (optional)",
+        verify="Verify live before delivery (default true)",
+    )
+    async def script(
+        ctx: commands.Context,
+        query: str,
+        feature: str = "",
+        model: str = "",
+        verify: bool = True,
+    ) -> None:
+        await ctx.defer()
+        status = await ctx.send(view=v2_text("Working", f"Resolving `{query}`…"))
+        try:
+            result = await bot.pipeline.generate(
+                query, feature, model=model, verify=verify,
+                max_attempts=bot.config.generate_attempts,
+            )
+        except BusyRun:
+            await status.edit(view=v2_text("Already running", "A run for this query is already in progress "))
+            return
+        except VerificationFailed as exc:
+            await status.edit(view=failure_view("generate", exc.log))
+            return
+        except Exception as exc:
+            LOG.exception("generation failed")
+            import roblox as _roblox
+
+            if isinstance(exc, _roblox.RobloxError):
+                await status.edit(
+                    view=v2_text(
+                        "Could not resolve that game",
+                        f"```{exc}```"[:1500]
+                        + "\nTip: paste the Roblox game link or place ID instead of the name.",
+                        RED,
+                    )
+                )
+                return
+            await status.edit(
+                view=v2_text("Failed", "Generation failed. Check the bot logs for details.", RED)
+            )
+            return
+        bot.store.log_history(
+            {
+                "guild": ctx.guild.id if ctx.guild else None,
+                "channel": ctx.channel.id if ctx.channel else None,
+                "game": result.game.name,
+                "place": result.game.place_id,
+                "kind": "generate",
+                "model": result.model_actual,
+                "provider": result.provider,
+                "verified": result.verified,
+                "attempts": result.attempts,
+            }
+        )
+        try:
+            await post_script(ctx, result, "generate")
+        except discord.HTTPException:
+            LOG.exception("could not deliver one-off script")
+            await status.edit(view=v2_text("Delivery failed", "I could not post the script file here. Check my attachment permissions.", RED))
+            return
+        await status.edit(view=v2_text(" Done ", "Script file posted below. "))
+
+    @bot.hybrid_command(name="mcpstatus", description="Check the Delta MCP bridge status.")
+    async def mcpstatus(ctx: commands.Context) -> None:
+        await ctx.defer()
+        text = await bot.pipeline.status()
+        await ctx.send(view=v2_text(" MCP status", f"```{text[:1900]}```"))
+
+    @bot.hybrid_command(
+        name="connect",
+        description="Get the loadstring that connects an executor to this bridge.",
+    )
+    @app_commands.describe(
+        host="Public host:port the phone should reach, e.g. 1.2.3.4:16384"
+    )
+    async def connect(ctx: commands.Context, host: str = "") -> None:
+        await ctx.defer()
+        if bot.config.mcp_token and not ctx.interaction:
+            await ctx.send(view=v2_text(
+                " Private connection", "Use the /connect slash command to receive the token privately."
+            ))
+            return
+        try:
+            text = await bot.pipeline.connector_script(host)
+        except Exception:
+            LOG.exception("connector command failed")
+            await ctx.send(
+                view=v2_text("Connect failed", "Check the host setting and bot logs.", RED)
+            )
+            return
+        target = (
+            ctx.send(view=v2_text(" Connect your executor (private)", f"```lua\n{text[:3900]}\n```"), ephemeral=True)
+            if ctx.interaction
+            else ctx.send(view=v2_text(" Connect your executor", f"```lua\n{text[:3900]}\n```"))
+        )
+        await target
+
+    return bot
+
+

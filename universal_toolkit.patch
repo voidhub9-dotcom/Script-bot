@@ -1,0 +1,401 @@
+--- a/config.py
++++ b/config.py
+@@ -59,6 +59,13 @@
+     deterministic_snowy_shell: bool = False  # opt in until verified on UGPhone
+     passive_observation_seconds: int = 0  # unattended default; opt in to a demonstration window
+     autonomous_general_fallback: bool = True  # only read-only if no verified call contracts
++    # With no verified call contract, deliver the engine-level universal toolkit instead of the
++    # four read-only inspections. UNIVERSAL_TOOLKIT=0 restores the old read-only hub.
++    universal_toolkit: bool = True
++    # Learn the game first (full client dump, then decide features from it). GAME_PROFILE=0 skips it.
++    game_profile: bool = True
++    # The active probe fires a few safe interaction points to see what they do. PROFILE_ACTIVE_PROBE=0 = observe only.
++    profile_active_probe: bool = True
+     game_web_research_enabled: bool = True  # search public metadata for feature ideas
+     brave_search_key: str = ""  # optional broader script-site search
+ 
+@@ -127,6 +134,9 @@
+             deterministic_snowy_shell=os.getenv("DETERMINISTIC_SNOWY_SHELL", "0").lower() in ("1", "true", "yes", "on"),
+             passive_observation_seconds=max(0, min(60, int(os.getenv("PASSIVE_OBSERVATION_SECONDS", "0")))),
+             autonomous_general_fallback=os.getenv("AUTONOMOUS_GENERAL_FALLBACK", "1").lower() not in ("0", "false", "no"),
++            universal_toolkit=os.getenv("UNIVERSAL_TOOLKIT", "1").lower() not in ("0", "false", "no"),
++            game_profile=os.getenv("GAME_PROFILE", "1").lower() not in ("0", "false", "no"),
++            profile_active_probe=os.getenv("PROFILE_ACTIVE_PROBE", "1").lower() not in ("0", "false", "no"),
+             game_web_research_enabled=os.getenv("GAME_WEB_RESEARCH_ENABLED", "1").lower() not in ("0", "false", "no"),
+             queue_allow_local_snap=os.getenv("AUTO_QUEUE_ALLOW_LOCAL_SNAP", "1").strip().lower() in ("1", "true", "yes", "on"),
+             auto_requeue_enabled=os.getenv("AUTO_REQUEUE", "1").strip().lower() in ("1", "true", "yes", "on"),
+--- a/pipeline.py
++++ b/pipeline.py
+@@ -40,7 +40,10 @@
+                                  invented_lookup_issues, evidence_repair_guidance)
+ from snowy_shell import FeatureModule, assemble as assemble_snowy
+ from autonomous_general import build_readonly_hub
++from universal_toolkit import (FEATURES as UNIVERSAL_FEATURES, build_universal_toolkit,
++                               UNIVERSAL_SCRIPT_LABEL)
+ from autonomous_investigation import investigate
++import game_profile
+ from auto_queue import (QUEUE_LUA, STATUS_LUA, START_MARKER, STATUS_MARKER,
+                         PROBE_MARKER, PROBE_WRITE_LUA, PROBE_READ_LUA, parse_status,
+                         DIAG_LUA, parse_diagnostics, describe_diagnostics,
+@@ -165,6 +168,7 @@
+     _SOAK_SECONDS = 5
+     _HOOK_GRACE_POLLS = 3
+     _HOOK_GRACE_POLL_SECONDS = 1.5
++    _LEARN_POLL_SECONDS = 2.0
+ 
+     def __init__(self, config: Config, llm=None) -> None:
+         self.config = config
+@@ -1137,15 +1141,25 @@
+                         "No current-session evidence of an actionable gameplay remote. "
+                         "Automation was not invented; autonomous read-only fallback is disabled."
+                     ])
+-                await _emit("No confirmed gameplay call contract; building an unattended read-only utility hub (no AI credits)…")
+-                script = build_readonly_hub(ref.place_id, ref.label())
++                toolkit = bool(self.config.universal_toolkit)
++                if toolkit:
++                    await _emit("No confirmed gameplay call contract; building the universal toolkit (engine-level features, no AI credits)…")
++                    learned = await self._learn_game(ref, warnings, _emit) if verify else None
++                    script = build_universal_toolkit(ref.place_id, ref.label(),
++                                                     learned["plan"]["learned"] if learned and learned["actionable"] else None)
++                    what, tag, mode = "universal toolkit", "SB_UNIVERSAL_TOOLKIT", "universal_toolkit"
++                    evidence = ["UNIVERSAL TOOLKIT: engine-level features only; no game-specific action observed or proven"]
++                else:
++                    await _emit("No confirmed gameplay call contract; building an unattended read-only utility hub (no AI credits)…")
++                    script = build_readonly_hub(ref.place_id, ref.label())
++                    what, tag, mode = "read-only hub", "SB_READONLY_FALLBACK", "read_only_fallback"
++                    evidence = ["READ-ONLY FALLBACK: no gameplay action observed or proven"]
+                 issues = _script_issues(script) + _preflight_issues(script)
+                 if issues:
+-                    raise VerificationFailed(["Autonomous read-only hub failed static checks"] + issues)
+-                evidence = ["READ-ONLY FALLBACK: no gameplay action observed or proven"]
++                    raise VerificationFailed([f"Autonomous {what} failed static checks"] + issues)
+                 if verify:
+-                    await _emit("Live-testing the read-only hub startup in the selected game…")
+-                    passed, details = await self._verify(script, ref, warnings, tag="SB_READONLY_FALLBACK")
++                    await _emit(f"Live-testing the {what} startup in the selected game…")
++                    passed, details = await self._verify(script, ref, warnings, tag=tag)
+                     evidence.extend(details)
+                     if not passed:
+                         raise VerificationFailed(evidence)
+@@ -1153,16 +1167,31 @@
+                     evidence.append("Live startup verification skipped")
+                 report = self._audit_summary(script, ref, verify, evidence, context)
+                 report["request_fulfillment"] = {
+-                    "request_kind": "general", "delivery_mode": "read_only_fallback",
++                    "request_kind": "general", "delivery_mode": mode,
+                     "gameplay_request_fulfilled": False, "gameplay_behavior_verified": False,
+-                    "issues": [], "limitation": "No observed actionable remote call. Only read-only player/game utilities delivered.",
++                    "issues": [],
++                    "limitation": (
++                        "No observed actionable remote call, so no game-specific automation was written. "
++                        "Delivered engine-level client features that use no game remotes; none has been "
++                        "tested in this game." if toolkit else
++                        "No observed actionable remote call. Only read-only player/game utilities delivered."),
+                     "autonomous_investigation": investigation_report or {"status": "not-run", "gameplayVerified": False}
+                 }
++                if toolkit:
++                    report["request_fulfillment"]["game_profile"] = self._profile_report(learned)
++                    report["request_fulfillment"]["universal_features"] = [
++                        {"tab": tab, "feature": name, "detail": detail} for tab, name, detail in UNIVERSAL_FEATURES]
+                 return Result(game=ref, script=script, provider="local-deterministic", context=context,
+-                              warnings=warnings + ["Limited read-only fallback: gameplay automation was NOT fulfilled."],
++                              warnings=warnings + [
++                                  "Universal toolkit delivered: engine-level features only, game-specific automation was NOT written."
++                                  if toolkit else
++                                  "Limited read-only fallback: gameplay automation was NOT fulfilled."],
+                               client_name=client_name, model_actual="none (no model request)",
+                               verified=verify, attempts=0, verification=evidence,
+-                              reasoning="Additional read-only investigation did not establish a callable gameplay contract; delivered only limited inspection utilities.",
++                              reasoning=(
++                                  "Additional read-only investigation did not establish a callable gameplay contract; "
++                                  + ("delivered the deterministic universal toolkit (movement, ESP, aim assist, utilities)."
++                                     if toolkit else "delivered only limited inspection utilities.")),
+                               feature=feature, elapsed_seconds=round(time.monotonic()-_t0,1),
+                               verification_level="ui" if verify else "unverified", feature_audit=report)
+             prompt = self._build_prompt(ref, feature, context)
+@@ -1483,6 +1512,13 @@
+                     history, script, self._fix_prompt(detail) + "\n" + _lua_error_context(script, detail)
+                 )
+             if not verified:
++                if (self.config.universal_toolkit and self.config.autonomous_general_fallback
++                        and not self._bridge_unhealthy(log)):
++                    # The specific feature could not be built to the evidence gates. Deliver the
++                    # engine-level toolkit instead of nothing, clearly labelled as NOT the request.
++                    await _emit("Requested feature could not be built to the evidence gates; delivering the universal toolkit instead…")
++                    return await self._toolkit_after_failure(
++                        ref, feature, context, client_name, warnings, verify, _t0, log, attempts)
+                 raise VerificationFailed(log)
+             return Result(
+                 game=ref,
+@@ -1926,6 +1962,155 @@
+             if owned:
+                 self._release(run_key)
+ 
++    async def _learn_game(self, ref: "roblox.GameRef", warnings: list[str], emit) -> dict | None:
++        """Dump this game's client, then decide features from what was learned.
++
++        Returns None when it could not learn (no client, bridge limits, timeout); callers then deliver
++        the generic toolkit and say so. A partial dump is never used: it could misclassify mechanics.
++        """
++        if not self.config.game_profile:
++            return None
++        scan_id = uuid4().hex[:16]
++        active = bool(self.config.profile_active_probe)
++        try:
++            async with self._mcp() as mcp:
++                await mcp.list_tools()
++                if not await self._select_client(mcp, ref, warnings):
++                    warnings.append("learning: no executor client selected; generic toolkit delivered")
++                    return None
++                if await self._probe_place(mcp, ref) is not True:
++                    warnings.append("learning: client place could not be confirmed; generic toolkit delivered")
++                    return None
++                run_tool = mcp.find_tool("execute", "execute-file", "execute_file")
++                read_tool = mcp.find_tool("get-data-by-code", "data-by-code")
++                run_key = mcp.arg_key(run_tool, "code", "content", "source", "script") if run_tool else None
++                read_key = mcp.arg_key(read_tool, "code", "source", "script") if read_tool else None
++                if not (run_key and read_key):
++                    warnings.append("learning: bridge lacks execute or read-only inspection; generic toolkit delivered")
++                    return None
++                assert_selection(self.config.data_dir, ACTIVE_RUN.get())
++                await emit("Learning the game: dumping its client" + (" and probing safe interaction points…" if active else "…"))
++                await asyncio.wait_for(mcp.call_tool(run_tool, {run_key: game_profile.start_code(scan_id, active)}),
++                                       timeout=15.0)
++                deadline = time.monotonic() + game_profile.LEARN_TIMEOUT
++                status, expired = None, 0
++                while time.monotonic() < deadline:
++                    await asyncio.sleep(self._LEARN_POLL_SECONDS)
++                    try:
++                        raw = await asyncio.wait_for(mcp.call_tool(read_tool, {read_key: game_profile.status_code(scan_id)}),
++                                                     timeout=game_profile.PER_CALL_TIMEOUT)
++                    except (asyncio.TimeoutError, MCPError, OSError):
++                        continue
++                    if "SB_PROF_EXPIRED" in str(raw):
++                        expired += 1
++                        if expired >= 3:
++                            warnings.append("learning: the client did not accept the scan (another scan running?); generic toolkit delivered")
++                            return None
++                        continue
++                    status = game_profile.parse_status(raw, ref.place_id, scan_id)
++                    if status and status["state"] in ("done", "failed"):
++                        break
++                if not status or status["state"] != "done":
++                    detail = (status or {}).get("error") or "timed out"
++                    warnings.append(f"learning: scan did not finish ({detail}); generic toolkit delivered")
++                    return None
++                records: list[dict] = []
++                for page in range(game_profile.MAX_PAGES):
++                    meta = None
++                    for attempt in range(3):
++                        try:
++                            raw = await asyncio.wait_for(
++                                mcp.call_tool(read_tool, {read_key: game_profile.page_code(page, scan_id)}),
++                                timeout=game_profile.PER_CALL_TIMEOUT)
++                        except (asyncio.TimeoutError, MCPError, OSError):
++                            await asyncio.sleep(0.3 * (attempt + 1))
++                            continue
++                        meta = game_profile.parse_page(raw, ref.place_id, page, scan_id)
++                        if meta is not None:
++                            break
++                    if meta is None:
++                        warnings.append(f"learning: page {page} could not be read; generic toolkit delivered")
++                        return None
++                    records.extend(meta["items"])
++                    if meta["done"]:
++                        break
++                else:
++                    warnings.append("learning: dump did not end; generic toolkit delivered")
++                    return None
++                if len(records) != status["total"]:
++                    warnings.append("learning: record count does not match the scan status; generic toolkit delivered")
++                    return None
++        except (MCPError, asyncio.TimeoutError, OSError, ValueError) as exc:
++            warnings.append(f"learning unavailable ({type(exc).__name__}); generic toolkit delivered")
++            return None
++        probe = dict(status.get("probe") or {})
++        probe["mismatch"] = int(status.get("mismatch") or 0)
++        analysis = game_profile.analyze(records, ref.place_id, complete=not status.get("truncated", False), probe=probe)
++        plan = game_profile.decide(analysis)
++        dump_path = ""
++        try:
++            dump_path = str(game_profile.store_dump(self.config.data_dir, ref.place_id, records, analysis, plan,
++                                                    scan_id=scan_id, job_id=str(status.get("jobId", "")),
++                                                    complete=analysis.complete))
++        except OSError:
++            warnings.append("learning: could not save the dump")
++        learned = plan["learned"]
++        actionable = bool(learned["groups"] or learned["locations"] or learned["enemies"] or learned["replays"])
++        await emit("Learned: " + plan["summary"][0] + (" - choosing features from it" if actionable else " - nothing actionable"))
++        return {"plan": plan, "actionable": actionable, "records": len(records), "dump": dump_path,
++                "complete": analysis.complete, "counts": analysis.counts}
++
++    @staticmethod
++    def _profile_report(learned: dict | None) -> dict:
++        if not learned:
++            return {"learned": False}
++        return {"learned": True, "actionable": learned["actionable"], "records": learned["records"],
++                "complete": learned["complete"], "dump_file": Path(learned["dump"]).name if learned["dump"] else "",
++                "summary": learned["plan"]["summary"][:14],
++                "features": [{k: f[k] for k in ("feature", "mechanic", "confidence", "targets", "spends_currency", "why")}
++                             for f in learned["plan"]["features"][:14]]}
++
++    async def _toolkit_after_failure(self, ref, feature, context, client_name, warnings, verify,
++                                     t0, failure_log, attempts) -> "Result":
++        """Deliver the universal toolkit for a specific request that failed its gates.
++
++        The requested feature was NOT built and the report says so. The toolkit must still pass
++        the same static checks and live startup check; if it cannot, the original failure stands.
++        """
++        learned = await self._learn_game(ref, warnings, lambda message: asyncio.sleep(0)) if verify else None
++        script = build_universal_toolkit(ref.place_id, ref.label(),
++                                         learned["plan"]["learned"] if learned and learned["actionable"] else None)
++        issues = _script_issues(script) + _preflight_issues(script)
++        if issues:
++            raise VerificationFailed(list(failure_log) + ["universal toolkit failed static checks"] + issues)
++        reasons = [str(line)[:240] for line in failure_log if str(line).strip()][-6:]
++        evidence = ["UNIVERSAL TOOLKIT: delivered instead of the requested feature, which was NOT built"]
++        if verify:
++            passed, details = await self._verify(script, ref, warnings, tag="SB_UNIVERSAL_TOOLKIT")
++            evidence.extend(details)
++            if not passed:
++                raise VerificationFailed(list(failure_log) + evidence)
++        else:
++            evidence.append("Live startup verification skipped")
++        report = self._audit_summary(script, ref, verify, evidence, context)
++        report["request_fulfillment"] = {
++            "request_kind": "specific", "delivery_mode": "universal_toolkit",
++            "requested_feature": str(feature)[:200], "requested_feature_built": False,
++            "build_failure": reasons,
++            "gameplay_request_fulfilled": False, "gameplay_behavior_verified": False, "issues": [],
++            "limitation": ("The requested feature did not pass the evidence gates and was not delivered. "
++                           "Engine-level toolkit delivered instead; none of it has been tested in this game."),
++            "universal_features": [{"tab": t, "feature": n, "detail": d} for t, n, d in UNIVERSAL_FEATURES],
++            "game_profile": self._profile_report(learned),
++        }
++        return Result(game=ref, script=script, provider="local-deterministic", context=context,
++                      warnings=warnings + [f"Requested feature '{str(feature)[:80]}' was NOT built; universal toolkit delivered instead."],
++                      client_name=client_name, model_actual="none (toolkit fallback)",
++                      verified=verify, attempts=attempts, verification=evidence,
++                      reasoning="Generation did not satisfy the evidence gates; delivered the deterministic universal toolkit.",
++                      feature=feature, elapsed_seconds=round(time.monotonic() - t0, 1),
++                      verification_level="ui" if verify else "unverified", feature_audit=report)
++
+     def _audit_summary(self, script: str, ref: roblox.GameRef, verified: bool,
+                        log: list[str], context: str = '') -> dict:
+         report = audit_script(script).as_dict(
+--- a/discord_app.py
++++ b/discord_app.py
+@@ -1020,6 +1020,8 @@
+             tabs.append(found.group(1))
+         if len(tabs) >= limit:
+             break
++    if "local LEARNED = nil" in script:
++        tabs = [t for t in tabs if t != "Learned"]  # that tab is built only when learned data is baked in
+     return tabs
+ 
+ 
+@@ -1064,9 +1066,14 @@
+     attachment: discord.File | None = None,
+ ) -> discord.ui.LayoutView:
+     """Premium delivery card: game header + thumbnail, features, checklist, stats."""
+-    fallback = (result.feature_audit or {}).get("request_fulfillment", {}).get("delivery_mode") == "read_only_fallback"
+-    badge = ("READ-ONLY FALLBACK — no gameplay automation" if fallback else
+-             ("UI startup checked (features untested)" if result.verified else "Unverified"))
++    delivery_mode = (result.feature_audit or {}).get("request_fulfillment", {}).get("delivery_mode")
++    fallback = delivery_mode in ("read_only_fallback", "universal_toolkit")
++    if delivery_mode == "universal_toolkit":
++        from universal_toolkit import UNIVERSAL_SCRIPT_LABEL
++        badge = UNIVERSAL_SCRIPT_LABEL
++    else:
++        badge = ("READ-ONLY FALLBACK — no gameplay automation" if fallback else
++                 ("UI startup checked (features untested)" if result.verified else "Unverified"))
+     color = (PINK if fallback else (GREEN if result.verified else RED))
+     game_name = discord.utils.escape_markdown(
+         str(result.game.name or result.game.label()))
+@@ -1260,7 +1267,23 @@
+                 await asyncio.to_thread(write_report, report_path, audit,
+                     place_id=int(result.game.place_id), live_ui_passed=result.verified,
+                     report_data=result.feature_audit)
+-            if result.feature_audit.get("request_fulfillment", {}).get("delivery_mode") == "read_only_fallback":
++            delivery_mode = result.feature_audit.get("request_fulfillment", {}).get("delivery_mode")
++            fulfillment = result.feature_audit.get("request_fulfillment", {})
++            if delivery_mode == "universal_toolkit":
++                report_lines = [
++                    ("**Delivery:** Requested feature NOT built (it failed the evidence gates); universal toolkit delivered instead."
++                     if fulfillment.get("requested_feature_built") is False else
++                     "**Delivery:** Universal toolkit; game-specific automation NOT written (no observed remote contract)."),
++                    f"**Static:** {len(audit.features)} controls inspected; {len(audit.blockers)} blockers.",
++                    "**Scope:** Engine-level client features (movement, ESP, aim assist, camera, utility). "
++                    "Startup checked only; no feature has been tested in this game.",
++                ]
++                profile = fulfillment.get("game_profile") or {}
++                if profile.get("learned"):
++                    report_lines.append("**Learned from this game:** " + "; ".join(profile.get("summary", [])[:6])[:600])
++                else:
++                    report_lines.append("**Learned from this game:** nothing (could not dump the client); generic toolkit only.")
++            elif delivery_mode == "read_only_fallback":
+                 report_lines = [
+                     "**Delivery:** Read-only fallback; requested gameplay automation NOT implemented.",
+                     "**Scope:** Game/player/status inspection only. No gameplay outcomes verified.",
+--- a/tests/test_request_fulfillment.py
++++ b/tests/test_request_fulfillment.py
+@@ -95,14 +95,27 @@
+             return 'context',''
+         with patch('roblox.resolve',new=AsyncMock(return_value=GameRef(place_id=123,name='Test'))),\
+              patch.object(pipe,'_gather',new=gather):
++            result=await pipe.generate('Test',feature='general utility',verify=False)
++        # The settings-only shell is still never delivered; the gate's reason is kept in the report
++        # and the engine-level toolkit is delivered instead, labelled as not the request.
++        self.assertNotIn('Snowy Studios Settings Only',result.script)
++        self.assertNotEqual(result.script.strip(),EMPTY.strip())
++        report=result.feature_audit['request_fulfillment']
++        self.assertEqual(report['delivery_mode'],'universal_toolkit')
++        self.assertFalse(report['requested_feature_built'])
++        self.assertIn('request fulfillment',' '.join(report['build_failure']))
++        self.assertEqual(len(llm.history), 1)
++        # with the toolkit disabled the old behavior (raise) is unchanged
++        pipe=Pipeline(Config(generate_attempts=1,universal_toolkit=False),FakeLLM(['```lua\n'+EMPTY+'\n```']))
++        with patch('roblox.resolve',new=AsyncMock(return_value=GameRef(place_id=123,name='Test'))),\
++             patch.object(pipe,'_gather',new=gather):
+             with self.assertRaises(VerificationFailed) as ex:
+                 await pipe.generate('Test',feature='general utility',verify=False)
+         self.assertIn('request fulfillment',str(ex.exception.log))
+-        self.assertEqual(len(llm.history), 1)
+ 
+     async def test_unattended_readonly_fallback_does_not_call_model(self):
+         llm=FakeLLM([])
+-        pipe=Pipeline(Config(deterministic_snowy_shell=True),llm)
++        pipe=Pipeline(Config(deterministic_snowy_shell=True,universal_toolkit=False),llm)
+         with patch('roblox.resolve',new=AsyncMock(return_value=GameRef(place_id=123,name='Test'))),\
+              patch.object(pipe,'_gather',new=AsyncMock(return_value=('context',''))):
+             result=await pipe.generate('Test',feature='general utility',verify=False)
+--- a/tests/test_hardening.py
++++ b/tests/test_hardening.py
+@@ -141,7 +141,7 @@
+ 
+     async def test_all_providers_failing_produces_useful_log(self):
+         llm = FakeLLM([LLMError('unavailable'), LLMError('still unavailable')])
+-        pipe = Pipeline(Config(), llm)
++        pipe = Pipeline(Config(universal_toolkit=False), llm)
+         ref = GameRef(place_id=345, name='Example')
+         with patch('roblox.resolve', new=AsyncMock(return_value=ref)), patch.object(
+             pipe, '_gather', new=AsyncMock(return_value=('context', ''))
+@@ -151,6 +151,18 @@
+         self.assertEqual(len(ctx.exception.log), 2)
+         self.assertIn('model provider error', ctx.exception.log[1])
+ 
++    async def test_all_providers_failing_keeps_the_reasons_when_the_toolkit_is_delivered(self):
++        llm = FakeLLM([LLMError('unavailable'), LLMError('still unavailable')])
++        pipe = Pipeline(Config(), llm)
++        ref = GameRef(place_id=345, name='Example')
++        with patch('roblox.resolve', new=AsyncMock(return_value=ref)), patch.object(
++            pipe, '_gather', new=AsyncMock(return_value=('context', ''))
++        ):
++            result = await pipe.generate('Example', feature='show a status', verify=False, max_attempts=2)
++        report = result.feature_audit['request_fulfillment']
++        self.assertFalse(report['requested_feature_built'])
++        self.assertIn('model provider error', ' '.join(report['build_failure']))
++
+     async def test_runtime_missing_gui_never_approved(self):
+         data = tempfile.TemporaryDirectory()
+         self.addCleanup(data.cleanup)

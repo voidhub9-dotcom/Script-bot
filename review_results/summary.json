@@ -1,0 +1,36 @@
+{
+  "date": "2026-11-09",
+  "baseline": {
+    "passed": 193,
+    "skipped": 2,
+    "failures": 0,
+    "python_compiled": 319
+  },
+  "final": {
+    "tests": 247,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 2,
+    "passed": 245,
+    "python_compiled": 323,
+    "wall_seconds": 32.23,
+    "test_timeout_seconds": 30
+  },
+  "new_passing_cases": 52,
+  "live_deployed": false,
+  "ugphone_functionally_verified": false,
+  "native_luau_compiler_tested": false,
+  "lua_simulation_runtime": "Lupa 2.8",
+  "node_route_test": "PASS (TypeScript 5.9.3 transpilation and local route simulation)",
+  "panel_selection_python_tests": {
+    "passed": 2
+  },
+  "baseline_zip_sha256": "d79bd142d2f035889ccc0ec1854c92898122392d79d26e4ce4854ef916e36084",
+  "python": "3.12.14",
+  "limits": [
+    "two missing-v9-fixture skips",
+    "discord.py audioop deprecation warning",
+    "full bridge and Android sources absent",
+    "deterministic shell opt-in pending live acceptance"
+  ]
+}

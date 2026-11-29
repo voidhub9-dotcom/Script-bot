@@ -1,0 +1,11 @@
+{
+  "mode": "disposable filesystem simulation; no service actions",
+  "planned_files": 24,
+  "applied_files": 24,
+  "restored_files": 24,
+  "installed_hashes_match": true,
+  "rollback_hashes_match": true,
+  "repeat_plan_empty": true,
+  "repeat_rollback_noop": true,
+  "env_venv_data_preserved": true
+}

@@ -1,0 +1,1019 @@
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,16 @@
++## Session supervisor and gameplay verification gate (2026-11-10)
++
++See [SELF_HEALING_VERIFICATION_RELEASE_20261110.md](SELF_HEALING_VERIFICATION_RELEASE_20261110.md).
++`/sessionhealth` reports the current recovery state; `/sessionreset ACKNOWLEDGE_UNKNOWN_OUTCOME`
++requires server-manager/bot-owner permissions and clears the safety block only after
++an operator has inspected a potentially half-executed session. Three missing presence
++heartbeats degrade status; a read-only bridge recovery attempts to reacquire the
++correct executor without replaying any execute/teleport action. An exact Lua SHA,
++PlaceId, universe and JobId bind each startup check. Changing servers during the
++check invalidates it. `/featurediagnose` distinguishes startup verification from
++human-reported or read-only feature observations; it does not assert actual gameplay
++behavior. The existing queue and Android/bridge implementations are unchanged.
++
+ ## Gameplay diagnostics update (2026-11-10)
+ 
+ See [GAMEPLAY_DIAGNOSTICS_20261110.md](GAMEPLAY_DIAGNOSTICS_20261110.md).
+--- a/config.py
++++ b/config.py
+@@ -80,6 +80,10 @@
+     max_run_seconds: float = 1800.0
+     bridge_breaker_threshold: int = 2
+     bridge_breaker_cooldown: int = 120
++    session_supervisor_enabled: bool = True
++    session_recovery_threshold: int = 3
++    session_recovery_cooldown: int = 60
++    session_recovery_attempts: int = 2
+ 
+     @classmethod
+     def from_env(cls) -> "Config":
+@@ -141,6 +145,11 @@
+             max_run_seconds=max(30.0, min(7200.0, float(os.getenv("MAX_RUN_SECONDS", "1800")))),
+             bridge_breaker_threshold=max(1, min(10, int(os.getenv("BRIDGE_BREAKER_THRESHOLD", "2")))),
+             bridge_breaker_cooldown=max(10, min(3600, int(os.getenv("BRIDGE_BREAKER_COOLDOWN", "120")))),
++            session_supervisor_enabled=os.getenv('SESSION_SUPERVISOR_ENABLED', '1').lower()
++                in ('1','true','yes','on'),
++            session_recovery_threshold=max(1, min(8, int(os.getenv('SESSION_RECOVERY_THRESHOLD','3')))),
++            session_recovery_cooldown=max(1, min(3600, int(os.getenv('SESSION_RECOVERY_COOLDOWN','60')))),
++            session_recovery_attempts=max(1, min(3, int(os.getenv('SESSION_RECOVERY_ATTEMPTS','2')))),
+         )
+ 
+     def validate(self) -> list[str]:
+--- a/pipeline.py
++++ b/pipeline.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import hashlib
+ import json
+ import logging
+ import os
+@@ -55,6 +56,8 @@
+ from feature_audit import (_lexical_masks, audit_script, remote_names_for_observation,
+                            read_only_remote_probe_lua, remote_class_conflicts)
+ from mcp_client import MCPClient, MCPError
++from session_supervisor import SessionSupervisor, SessionUnavailable, parse_fingerprint
++from gameplay_verification import evaluate_startup
+ from production import ACTIVE_RUN, BridgeCircuitBreaker, UsageLedger, tracked, assert_selection
+ 
+ LOG = logging.getLogger("scriptbot.pipeline")
+@@ -171,6 +174,9 @@
+         self.bridge_breaker = BridgeCircuitBreaker(
+             config.bridge_breaker_threshold, config.bridge_breaker_cooldown
+         )
++        self.sessions = SessionSupervisor(config.data_dir,
++                                          threshold=config.session_recovery_threshold,
++                                          cooldown_seconds=config.session_recovery_cooldown)
+         # Meter every actual API completion, including rejected candidate
+         # responses and fallbacks. Do not record prompt text, code, or secrets.
+         clients = getattr(self.llm, "clients", [self.llm])
+@@ -212,6 +218,65 @@
+         return any(any(marker in line for marker in markers) for line in details)
+ 
+     async def _bridge_preflight(self, ref: roblox.GameRef, warnings: list[str]) -> None:
++        """One normal check, then bounded *read-only* revalidation on transient failure.
++
++        A failed generation must never be resumed or replayed automatically.
++        This retry only performs the normal MCP health checks and identity probes.
++        """
++        if self.config.session_supervisor_enabled:
++            state = self.sessions.snapshot()
++            if state['status'] in ('interrupted','quarantined'):
++                raise VerificationFailed([
++                    'session needs manual review after unknown outcome; '
++                    'run /sessionhealth and /sessionreset before generating',
++                    'no model credits spent on this generation'])
++        try:
++            await self._bridge_preflight_once(ref, warnings)
++            return
++        except VerificationFailed as first:
++            if self.config.session_supervisor_enabled:
++                self.sessions.report_connectivity_failure(
++                    int(ref.place_id), int(ref.universe_id or 0))
++            if not self.config.session_supervisor_enabled:
++                raise
++            description = ' '.join(first.log)
++            if ('missing tool:' in description or 'circuit open' in description or
++                    'no model credits' not in description):
++                raise  # contract errors and open circuit need human intervention
++            # The circuit-breaker is a separate kill switch; never bypass it.
++            if not self.bridge_breaker.allow():
++                raise
++            async def inspect() -> bool:
++                try:
++                    # Reconstruct a fresh MCP transport. No execute tool is invoked.
++                    async with self._mcp() as mcp:
++                        await mcp.list_tools()
++                        if any(not mcp.find_tool(*a) for a in (
++                            ('list-clients','clients'), ('set-active-client','select-client'),
++                            ('get-data-by-code','data-by-code'),
++                            ('get-console-output','console'), ('execute','execute-file','execute_file'))):
++                            return False
++                        if not await self._select_client(mcp, ref, warnings):
++                            return False
++                        if await self._probe_place(mcp, ref) is not True:
++                            return False
++                        if await self._console(mcp) is None:
++                            return False
++                        return await self._snowy_state(mcp) is not None
++                except (MCPError, RuntimeError, OSError, asyncio.TimeoutError):
++                    return False
++            try:
++                restored = await self.sessions.restore_connectivity(
++                    int(ref.place_id), int(ref.universe_id or 0), inspect,
++                    max_attempts=self.config.session_recovery_attempts)
++            except SessionUnavailable:
++                raise first
++            if not restored:
++                raise first
++            warnings.append('Bridge reconnected and read-only identity confirmed; execution not replayed')
++            self.bridge_breaker.good()
++
++    async def _bridge_preflight_once(self, ref: roblox.GameRef, warnings: list[str]) -> None:
+         """Gate paid generation on real, observable client/bridge health."""
+         if not self.bridge_breaker.allow():
+             raise VerificationFailed([
+@@ -1867,6 +1932,9 @@
+         tag: str = "SB_CANDIDATE",
+     ) -> tuple[bool, list[str]]:
+         log: list[str] = []
++        supervisor = self.sessions if self.config.session_supervisor_enabled else None
++        op_id: str | None = None
++        first_identity: dict | None = None
+         try:
+             async with self._mcp() as mcp:
+                 execution_started = False
+@@ -1911,6 +1979,16 @@
+                     if not key:
+                         return False, ["execute tool has no code parameter"]
+                     assert_selection(self.config.data_dir, ACTIVE_RUN.get())
++                    if supervisor is not None:
++                        first_identity = await self._session_fingerprint(mcp)
++                        if not first_identity:
++                            return False, ['live session fingerprint / JobId unavailable; no execution attempted']
++                        try:
++                            op_id = supervisor.begin(
++                                int(ref.place_id), int(ref.universe_id or 0),
++                                first_identity, hashlib.sha256(script.encode('utf-8')).hexdigest())
++                        except SessionUnavailable as exc:
++                            return False, [f'session supervisor blocked unsafe execution: {exc}']
+                     execution_started = True
+                     loaded = await mcp.call_tool(load_tool, {key: _execution_wrapper(script, tag)})
+                     if loaded.startswith("ERROR:"):
+@@ -1976,13 +2054,33 @@
+                     observation = await self._read_only_feature_observation(mcp, script)
+                     if observation:
+                         log.append(observation)
++                    if supervisor is not None and op_id is not None:
++                        last_identity = await self._session_fingerprint(mcp)
++                        try:
++                            receipt = supervisor.finish(op_id, startup_passed=True,
++                                                        after=last_identity,
++                                                        reason='session changed during verification')
++                        except SessionUnavailable as exc:
++                            return False, log + [f'unsafe session update: {exc}']
++                        op_id = None
++                        report = evaluate_startup(script=script, start=first_identity,
++                                                  end=last_identity, startup_passed=True,
++                                                  operation=receipt)
++                        if not report['startup_verified']:
++                            return False, log + ['session identity changed; startup result unverified']
++                        log.append('Startup bound to exact Lua SHA and unchanged server JobId; '
++                                   'feature behavior NOT verified')
+                     return True, log
+                 except asyncio.CancelledError:
+                     if execution_started:
+                         try:
+                             async with asyncio.timeout(3.0):
+                                 if await self._probe_place(mcp, ref) is True:
+-                                    await self._unload(mcp)
++                                    if (supervisor is None or not op_id or
++                                            first_identity == await self._session_fingerprint(mcp)):
++                                        await self._unload(mcp)
++                                    else:
++                                        warnings.append('cancellation cleanup blocked: connected server changed')
+                         except (MCPError, OSError, asyncio.TimeoutError):
+                             warnings.append("cancelled startup cleanup unconfirmed; reconnect executor")
+                     raise
+@@ -1990,6 +2088,9 @@
+             return False, [f"bridge error: {exc}"]
+         except asyncio.TimeoutError:
+             return False, ["verification timed out"]
++        finally:
++            if op_id is not None and supervisor is not None:
++                supervisor.interrupt(op_id, 'verification ended without confirmed same-session startup; do not replay')
+ 
+     async def _read_only_feature_observation(self, mcp: MCPClient, script: str) -> str:
+         """Non-blocking evidence snapshot; never game-changing / never a gate.
+@@ -2193,6 +2294,23 @@
+             return None
+         place, universe = int(match.group(1)), int(match.group(2))
+         return (place, universe) if place > 0 and universe > 0 else None
++
++    async def _session_fingerprint(self, mcp: MCPClient) -> dict | None:
++        """Snapshot the live place/universe/JobId, not an MCP client-list label."""
++        tool = mcp.find_tool('get-data-by-code', 'data-by-code')
++        key = mcp.arg_key(tool, 'code', 'source', 'script') if tool else None
++        if not key:
++            return None
++        # No gameplay change: only three Roblox game properties are read.
++        code = ('return "SB_SESSION_ID:"..tostring(game.PlaceId)..":"..'
++                'tostring(game.GameId)..":"..tostring(game.JobId)')
++        try:
++            value = await asyncio.wait_for(mcp.call_tool(tool, {key: code}), timeout=8.0)
++        except (MCPError, OSError, asyncio.TimeoutError):
++            return None
++        if str(value).lstrip().startswith('ERROR:'):
++            return None
++        return parse_fingerprint(str(value))
+ 
+     async def _adopt_live_place(self, mcp: MCPClient, ref: roblox.GameRef,
+                                 warnings: list[str]) -> bool:
+--- a/discord_app.py
++++ b/discord_app.py
+@@ -484,6 +484,11 @@
+                         break
+             bot.store.record_game_presence(selected, places,
+                                            universe_match=universe_match)
++            # Presence is informational, not trusted execution evidence.
++            if bot.config.session_supervisor_enabled and target > 0:
++                bot.pipeline.sessions.observe_presence(
++                    target, int(selected.get('universeId') or 0),
++                    present=(target in places or universe_match))
+     except Exception:
+         LOG.exception("game presence heartbeat failed")
+ 
+@@ -2369,6 +2374,7 @@
+     async def featurediagnose(ctx: commands.Context, number: int) -> None:
+         from feature_audit import audit_script
+         from feature_diagnostics import diagnose_feature
++        from gameplay_verification import evaluate_feature
+         from feature_receipts import read_receipts
+         allowed = await bot.is_owner(ctx.author)
+         if ctx.guild:
+@@ -2396,7 +2402,15 @@
+             diag = diagnose_feature(audit, number, bot.config.data_dir,
+                                     channel.id, place, receipts)
+             trial = diag['trial_summary']
++            health = bot.pipeline.sessions.snapshot()
++            latest = health.get('last_operation') or {}
++            same_startup = (health['status'] == 'healthy'
++                            and health['target_place_id'] == place
++                            and latest.get('sha256') == audit.script_sha256
++                            and latest.get('outcome') == 'startup_verified')
++            assessment = evaluate_feature(diag, {'startup_verified':same_startup})
+             lines = [f"**{discord.utils.escape_markdown(diag['title'])}**",
++                     f"**Verification gate:** {assessment['level']} (not server-confirmed)",
+                      f"**Diagnostic:** {diag['status']}",
+                      f"**Human report:** {diag['human_report']} (self-reported)",
+                      f"**OFF/ON measurements:** {trial['status']} ({trial.get('trials', 0)} comparable trials)"]
+@@ -2743,6 +2757,53 @@
+             return
+         await status.edit(view=v2_text(" Done ", "Script file posted below. "))
+ 
++    @bot.hybrid_command(name='sessionhealth',
++                        description='Read-only session supervisor and latest startup check.')
++    async def sessionhealth(ctx: commands.Context) -> None:
++        if ctx.guild and not (ctx.author.guild_permissions.manage_guild or
++                              await bot.is_owner(ctx.author)):
++            await ctx.send('Only the server manager or bot owner can inspect session recovery state.',
++                           ephemeral=True)
++            return
++        data = bot.pipeline.sessions.snapshot()
++        operation = data.get('last_operation') or {}
++        current = data.get('active_operation') or {}
++        # No bridge tokens, job IDs, script source, or user identifiers exposed.
++        summary = (f"State: **{data['status']}**\n"
++                   f"Target: `{data['target_place_id']}`\n"
++                   f"Heartbeat misses: {data['heartbeat_misses']}\n"
++                   f"Recovery failures: {data['recovery_failures']}\n"
++                   f"Last startup: `{operation.get('outcome','none')}`\n"
++                   f"Operation in progress: **{'yes' if current else 'no'}**\n"
++                   f"Last problem: {str(data.get('last_error') or 'none')[:180]}\n"
++                   "Presence is not gameplay verification; interrupted actions are never automatically replayed.")
++        await ctx.send(view=v2_text('ScriptBot Session Supervisor', summary), ephemeral=True)
++
++    @bot.hybrid_command(name='sessionreset',
++                        description='After investigating, explicitly clear a quarantined session.')
++    async def sessionreset(ctx: commands.Context, confirmation: str) -> None:
++        if not (ctx.author.guild_permissions.manage_guild if ctx.guild else
++                await bot.is_owner(ctx.author)):
++            await ctx.send('Server manager or bot owner permission required.', ephemeral=True)
++            return
++        if confirmation != 'ACKNOWLEDGE_UNKNOWN_OUTCOME':
++            await ctx.send('Review the running Roblox session first. To clear the block, '
++                           'run `/sessionreset ACKNOWLEDGE_UNKNOWN_OUTCOME`. '
++                           'A previous script may have partially executed.', ephemeral=True)
++            return
++        if bot.pipeline._run_locks or bot._runs:
++            await ctx.send('An operation is still running. Stop it and let cleanup complete first.',
++                           ephemeral=True)
++            return
++        from session_supervisor import SessionUnavailable
++        try:
++            bot.pipeline.sessions.clear_quarantine(operator_approved=True)
++        except SessionUnavailable as exc:
++            await ctx.send(f'Cannot reset: {exc}', ephemeral=True)
++            return
++        await ctx.send('Session state cleared. A NEW live preflight and exact-session startup '
++                       'verification are required before success can be reported.', ephemeral=True)
++
+     @bot.hybrid_command(name="mcpstatus", description="Check the Delta MCP bridge status.")
+     async def mcpstatus(ctx: commands.Context) -> None:
+         await ctx.defer()
+--- a/session_supervisor.py
++++ b/session_supervisor.py
+@@ -0,0 +1,302 @@
++"""Persistent, fail-closed session state for ScriptBot's external Roblox client.
++
++The supervisor may retry *read-only connectivity/identity probes*. It never
++replays an execute/teleport/tool action after an uncertain response. A reboot
++turns an in-flight verification into ``interrupted``, not success.
++
++Presence from client labels is weak evidence; only the pipeline's live game +
++JobId fingerprint is strong enough to bind one startup verification run.
++"""
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import re
++import tempfile
++import threading
++import time
++from pathlib import Path
++from typing import Awaitable, Callable
++from uuid import uuid4
++
++SCHEMA = 1
++STATES = {'unknown', 'healthy', 'degraded', 'recovering', 'quarantined', 'interrupted'}
++JOB_RE = re.compile(r'^[A-Za-z0-9_-]{5,128}$')
++
++
++class SessionUnavailable(RuntimeError):
++    """A session is not trustworthy enough to safely continue execution."""
++
++
++def _stamp() -> float:
++    return time.time()
++
++
++def _new(target: int = 0, universe: int = 0) -> dict:
++    return dict(schema=SCHEMA, target_place_id=target, target_universe_id=universe,
++                status='unknown', heartbeat_misses=0, last_presence_at=0.0,
++                last_verified_at=0.0, last_error='', recovery_failures=0,
++                retry_after=0.0, active_operation=None, last_operation=None,
++                last_session_fingerprint=None)
++
++
++def parse_fingerprint(text: str) -> dict | None:
++    """Only parse an explicit marker, never bridge metadata or client labels."""
++    m = re.search(r'SB_SESSION_ID:([0-9]{1,20}):([0-9]{1,20}):([A-Za-z0-9_-]{5,128})(?![A-Za-z0-9_-])', text)
++    if not m:
++        return None
++    place, universe = int(m.group(1)), int(m.group(2))
++    job = m.group(3)
++    if place <= 0 or universe <= 0 or not JOB_RE.fullmatch(job):
++        return None
++    return {'place_id':place, 'universe_id':universe, 'job_id':job}
++
++
++def same_session(before: dict | None, after: dict | None) -> bool:
++    return (isinstance(before, dict) and isinstance(after, dict)
++            and all(before.get(k) == after.get(k) for k in ('place_id', 'universe_id', 'job_id'))
++            and bool(before.get('job_id')))
++
++
++class SessionSupervisor:
++    """One selected-game session, with crash-safe operation and retry checkpoints."""
++    def __init__(self, data_dir: str | Path, *, threshold: int = 3,
++                 cooldown_seconds: float = 60.0, now: Callable[[], float] = _stamp):
++        self.path = Path(data_dir) / 'session_supervisor.json'
++        self.threshold = max(1, min(int(threshold), 8))
++        self.cooldown = max(1.0, float(cooldown_seconds))
++        self._now = now
++        self._lock = threading.RLock()
++        self._recovery_lock = asyncio.Lock()
++        self._corrupt = False
++        self._state = self._load()
++        if self._state.get('active_operation'):
++            self._state['status'] = 'interrupted'
++            self._state['last_error'] = 'process restarted with verification in progress; outcome unknown'
++            self._state['last_operation'] = {'id': self._state['active_operation']['id'],
++                                             'outcome': 'interrupted'}
++            self._state['active_operation'] = None
++            self._save()
++
++    def _load(self) -> dict:
++        if not self.path.exists():
++            return _new()
++        try:
++            data = json.loads(self.path.read_text(encoding='utf-8'))
++            if not isinstance(data, dict) or data.get('schema') != SCHEMA or data.get('status') not in STATES:
++                raise ValueError('invalid state schema')
++            if not isinstance(data.get('target_place_id'), int) or not isinstance(data.get('target_universe_id'), int):
++                raise ValueError('invalid target')
++            if data.get('active_operation') is not None:
++                op = data['active_operation']
++                if not isinstance(op, dict) or not isinstance(op.get('id'), str):
++                    raise ValueError('invalid operation')
++            clean = _new(data['target_place_id'], data['target_universe_id'])
++            clean.update({key: value for key, value in data.items() if key in clean})
++            return clean
++        except (ValueError, OSError, TypeError):
++            self._corrupt = True
++            state = _new()
++            state.update(status='quarantined', last_error='invalid saved supervisor state; manual reset needed')
++            return state
++
++    def _save(self) -> None:
++        """Durable replace; never put secrets, scripts, or raw bridge text here."""
++        self.path.parent.mkdir(parents=True, exist_ok=True)
++        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix='.session-', suffix='.tmp')
++        try:
++            with os.fdopen(fd, 'w', encoding='utf-8') as f:
++                json.dump(self._state, f, ensure_ascii=True, separators=(',', ':'))
++                f.flush()
++                os.fsync(f.fileno())
++            os.replace(tmp, self.path)
++            # Durability of rename on power loss, where supported.
++            if hasattr(os, 'O_DIRECTORY'):
++                dirfd = os.open(self.path.parent, os.O_DIRECTORY)
++                try: os.fsync(dirfd)
++                finally: os.close(dirfd)
++        finally:
++            if os.path.exists(tmp): os.unlink(tmp)
++
++    def snapshot(self) -> dict:
++        with self._lock:
++            return json.loads(json.dumps(self._state))
++
++    def _target(self, place: int, universe: int) -> None:
++        if place <= 0 or universe < 0:
++            raise ValueError('invalid selected target')
++        previous_place = self._state['target_place_id']
++        previous_universe = self._state['target_universe_id']
++        if previous_place == place:
++            # An absent universe ID is not a NEW game. Do not discard an
++            # interrupted/quarantined operation because a heartbeat omits it.
++            if universe == 0 or universe == previous_universe:
++                return
++            if previous_universe == 0:
++                self._state['target_universe_id'] = universe
++                self._save()
++                return
++            raise SessionUnavailable('conflicting universe for the same place; manual investigation required')
++        if self._state['active_operation']:
++            raise SessionUnavailable('selected game changed with verification in progress')
++        if previous_place and self._state['status'] in ('interrupted','quarantined'):
++            raise SessionUnavailable('previous selected game has unresolved outcome; manual reset required')
++        self._state = _new(place, universe)
++        self._save()
++
++    def report_connectivity_failure(self, place: int, universe: int) -> None:
++        with self._lock:
++            self._target(int(place), int(universe))
++            if self._state['status'] not in ('quarantined','interrupted'):
++                self._state['status'] = 'degraded'
++            self._state['last_error'] = 'bridge preflight or identity check failed'
++            self._save()
++
++    def observe_presence(self, place: int, universe: int, *, present: bool | None) -> dict:
++        """A bridge client label is NOT verified game identity.
++
++        ``None`` means health couldn't be queried, not a confirmed disconnect.
++        """
++        with self._lock:
++            self._target(int(place), int(universe))
++            if present is True:
++                self._state['last_presence_at'] = self._now()
++                self._state['heartbeat_misses'] = 0
++                # We do not promote from degraded to healthy based on labels.
++            elif present is False:
++                self._state['heartbeat_misses'] += 1
++                if self._state['heartbeat_misses'] >= self.threshold and self._state['status'] not in ('quarantined','recovering'):
++                    self._state['status'] = 'degraded'
++                    self._state['last_error'] = 'client missing from repeated presence observations'
++            self._save()
++            return self.snapshot()
++
++    def begin(self, place: int, universe: int, fingerprint: dict, sha: str) -> str:
++        """Create durable checkpoint immediately before a potentially side-effecting execute."""
++        if not re.fullmatch(r'[0-9a-f]{64}', sha):
++            raise ValueError('exact Lua SHA-256 required')
++        if not isinstance(fingerprint, dict) or int(fingerprint.get('place_id', 0)) <= 0 or not fingerprint.get('job_id'):
++            raise SessionUnavailable('missing trustworthy live JobId')
++        if int(fingerprint.get('place_id', 0)) != int(place):
++            raise SessionUnavailable('live place changed before execute')
++        if int(universe) > 0 and int(fingerprint.get('universe_id', 0)) != int(universe):
++            raise SessionUnavailable('universe changed before execute')
++        with self._lock:
++            self._target(int(place), int(universe))
++            known_universe = self._state['target_universe_id']
++            if known_universe > 0 and int(fingerprint.get('universe_id', 0)) != known_universe:
++                raise SessionUnavailable('fingerprint differs from selected game universe')
++            if self._corrupt or self._state['status'] in ('quarantined', 'interrupted'):
++                raise SessionUnavailable('session quarantined or interrupted; operator must review and reset')
++            if self._state['active_operation']:
++                raise SessionUnavailable('another operation has uncertain outcome')
++            operation_id = uuid4().hex
++            self._state['active_operation'] = dict(id=operation_id, started_at=self._now(),
++                                                   sha256=sha, fingerprint=dict(fingerprint))
++            self._state['last_error'] = ''
++            self._save()
++            return operation_id
++
++    def finish(self, op_id: str, *, startup_passed: bool, after: dict | None,
++               reason: str = '') -> dict:
++        with self._lock:
++            op = self._state.get('active_operation')
++            if not isinstance(op, dict) or op.get('id') != op_id:
++                raise SessionUnavailable('stale operation result; refusing to mark verified')
++            continuity = same_session(op['fingerprint'], after)
++            outcome = ('startup_verified' if startup_passed and continuity else
++                       'session_changed' if not continuity else 'startup_failed')
++            self._state['active_operation'] = None
++            self._state['last_operation'] = dict(id=op_id, outcome=outcome,
++                                                 sha256=op['sha256'], finished_at=self._now())
++            if outcome == 'startup_verified':
++                self._state.update(status='healthy', recovery_failures=0, retry_after=0.0,
++                                   last_verified_at=self._now(), last_error='',
++                                   last_session_fingerprint=dict(after), heartbeat_misses=0)
++            else:
++                self._state['status'] = 'interrupted' if outcome == 'session_changed' else 'degraded'
++                self._state['last_error'] = (reason[:180] if reason else outcome)
++            self._save()
++            return dict(self._state['last_operation'])
++
++    def interrupt(self, op_id: str, reason: str = 'unconfirmed execution outcome') -> None:
++        """Used for cancellation/transport loss: never silently retry the action."""
++        with self._lock:
++            op = self._state.get('active_operation')
++            if not isinstance(op, dict) or op.get('id') != op_id:
++                return
++            self._state['active_operation'] = None
++            self._state['last_operation'] = dict(id=op_id, outcome='interrupted',
++                                                 sha256=op['sha256'], finished_at=self._now())
++            self._state['status'] = 'interrupted'
++            self._state['last_error'] = reason[:180]
++            self._save()
++
++    async def restore_connectivity(self, place: int, universe: int,
++                                   probe: Callable[[], Awaitable[bool]], *,
++                                   max_attempts: int = 2, delay: float = 0.25) -> bool:
++        """Bounded read-only probe retries; NO execution or gameplay replay.
++
++        Only the caller knows how to inspect live identity, and MUST supply a
++        probe that makes no gameplay changes. Backoff persists after failure.
++        """
++        with self._lock:
++            self._target(place, universe)
++            if self._corrupt or self._state['status'] in ('quarantined', 'interrupted'):
++                raise SessionUnavailable('supervisor quarantined or interrupted; operator review required')
++            if self._state['active_operation']:
++                raise SessionUnavailable('verification in flight; cannot start recovery')
++            if self._now() < self._state['retry_after']:
++                raise SessionUnavailable('recovery cooldown active')
++        async with self._recovery_lock:
++            with self._lock:
++                # Recheck AFTER acquiring lock to prevent duplicate recovery.
++                if self._state['active_operation'] or self._now() < self._state['retry_after']:
++                    raise SessionUnavailable('recovery already running or in cooldown')
++                self._state['status'] = 'recovering'
++                self._save()
++            for attempt in range(max(1,min(max_attempts,3))):
++                try:
++                    ready = await probe()
++                except asyncio.CancelledError:
++                    with self._lock:
++                        self._state['status'] = 'interrupted'
++                        self._state['last_error'] = 'connectivity check cancelled'
++                        self._save()
++                    raise
++                except Exception:
++                    # Unknown probe exception is not a reason to mark healthy.
++                    ready = False
++                if ready is True:
++                    with self._lock:
++                        # A successful read-only probe is not a completed startup verification.
++                        self._state['status'] = 'degraded'
++                        self._state['last_error'] = 'bridge restored; new script verification required'
++                        self._state['recovery_failures'] = 0
++                        self._state['retry_after'] = 0.0
++                        self._save()
++                    return True
++                if attempt < max_attempts-1:
++                    await asyncio.sleep(max(0.0,min(delay*(2**attempt),2.0)))
++            with self._lock:
++                self._state['recovery_failures'] += 1
++                failures = self._state['recovery_failures']
++                self._state['status'] = 'quarantined' if failures >= self.threshold else 'degraded'
++                self._state['retry_after'] = self._now() + min(self.cooldown * (2 ** (failures-1)), 3600.0)
++                self._state['last_error'] = 'read-only bridge revalidation failed; no scripts replayed'
++                self._save()
++            return False
++
++    def clear_quarantine(self, *, operator_approved: bool = False) -> None:
++        if not operator_approved:
++            raise SessionUnavailable('explicit operator approval required')
++        with self._lock:
++            if self._state['active_operation']:
++                raise SessionUnavailable('verification still in progress')
++            self._corrupt = False
++            self._state['status'] = 'unknown'
++            self._state['retry_after'] = 0.0
++            self._state['recovery_failures'] = 0
++            self._state['last_error'] = ''
++            self._save()
+--- a/gameplay_verification.py
++++ b/gameplay_verification.py
+@@ -0,0 +1,50 @@
++"""Evidence classification for feature tests; not a synthetic success detector.
++
++A loaded GUI and client-observed metric differences are not gameplay proof.
++The gate binds startup to the exact script version and unchanged Roblox job,
++and keeps human outcomes distinct from server-backed behavior confirmation.
++"""
++from __future__ import annotations
++import hashlib
++from typing import Any
++
++
++def script_sha256(script: str) -> str:
++    return hashlib.sha256(script.encode('utf-8')).hexdigest()
++
++
++def evaluate_startup(*, script: str, start: dict | None,
++                     end: dict | None, startup_passed: bool, operation: dict | None = None) -> dict:
++    from session_supervisor import same_session
++    continuity = same_session(start, end)
++    consistent_operation = bool(operation and operation.get('sha256') == script_sha256(script)
++                                and operation.get('outcome') == 'startup_verified')
++    verified = bool(startup_passed and continuity and consistent_operation)
++    return {'script_sha256':script_sha256(script),
++            'status':'startup_verified' if verified else 'unverified',
++            'startup_verified':verified, 'behavior_verified':False,
++            'session_continuity':continuity,
++            'reason':('UI/startup observation only; no gameplay behavior established'
++                      if verified else 'startup was not confirmed in one unchanged Roblox session')}
++
++
++def evaluate_feature(diagnosis: dict[str,Any], startup: dict | None = None) -> dict:
++    """Fail-closed behavior report from existing human and read-only diagnostics.
++
++    New trusted server instrumentation can be plugged in later; the existing
++    client metrics are NOT authenticated server acceptance.
++    """
++    status = str(diagnosis.get('status','untested_or_inconclusive'))
++    if status == 'static_blocker' or status == 'human_reported_failure':
++        level = 'failed_or_blocked'
++    elif status == 'human_reported_pass_unconfirmed':
++        level = 'user_reported_pass'
++    elif startup and startup.get('startup_verified'):
++        level = 'startup_verified_only'
++    else:
++        level = 'unverified'
++    return {'feature_id': diagnosis.get('feature_id',''),
++            'script_sha256':diagnosis.get('script_sha256',''),
++            'level':level, 'behavior_verified':False,
++            'trial_association':diagnosis.get('trial_summary',{}).get('status','inconclusive'),
++            'notes':'Client measurements and human reports are not server-authenticated behavior proof.'}
+--- a/tests/test_session_supervisor.py
++++ b/tests/test_session_supervisor.py
+@@ -0,0 +1,216 @@
++"""Offline acceptance tests for restart, session identity and no-replay boundaries."""
++from __future__ import annotations
++import asyncio
++import hashlib
++import json
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import AsyncMock, patch
++
++from config import Config
++from pipeline import Pipeline
++from roblox import GameRef
++from session_supervisor import (SessionSupervisor, SessionUnavailable,
++                                parse_fingerprint, same_session)
++from gameplay_verification import evaluate_startup, evaluate_feature, script_sha256
++
++GOOD = {'place_id':123, 'universe_id':456, 'job_id':'test-job-11'}
++SHA = hashlib.sha256(b'print(1)').hexdigest()
++
++class SupervisorTests(unittest.TestCase):
++    def test_presence_is_weak_and_requires_consecutive_misses(self):
++        with tempfile.TemporaryDirectory() as root:
++            s = SessionSupervisor(root, threshold=3)
++            s.observe_presence(123,456,present=True)
++            self.assertEqual(s.snapshot()['status'],'unknown')
++            s.observe_presence(123,456,present=False)
++            s.observe_presence(123,456,present=False)
++            self.assertEqual(s.snapshot()['status'],'unknown')
++            s.observe_presence(123,456,present=False)
++            self.assertEqual(s.snapshot()['status'],'degraded')
++            s.observe_presence(123,456,present=True)
++            self.assertEqual(s.snapshot()['status'],'degraded')
++            self.assertEqual(s.snapshot()['heartbeat_misses'],0)
++
++    def test_startup_is_version_and_server_bound(self):
++        with tempfile.TemporaryDirectory() as root:
++            s = SessionSupervisor(root)
++            op = s.begin(123,456,GOOD,SHA)
++            with self.assertRaises(SessionUnavailable): s.begin(123,456,GOOD,SHA)
++            with self.assertRaises(SessionUnavailable): s.finish('fake', startup_passed=True,after=GOOD)
++            done=s.finish(op,startup_passed=True,after=dict(GOOD))
++            self.assertEqual(done['outcome'],'startup_verified')
++            self.assertEqual(s.snapshot()['status'],'healthy')
++            self.assertTrue(evaluate_startup(script='print(1)',start=GOOD,end=GOOD,
++                        startup_passed=True,operation=done)['startup_verified'])
++            self.assertFalse(evaluate_startup(script='print(2)',start=GOOD,end=GOOD,
++                        startup_passed=True,operation=done)['startup_verified'])
++
++    def test_server_teleport_mid_verification_blocks_next_execution(self):
++        with tempfile.TemporaryDirectory() as root:
++            s = SessionSupervisor(root)
++            op=s.begin(123,456,GOOD,SHA)
++            result=s.finish(op,startup_passed=True,after={**GOOD,'job_id':'different-job'})
++            self.assertEqual(result['outcome'],'session_changed')
++            self.assertEqual(s.snapshot()['status'],'interrupted')
++            with self.assertRaises(SessionUnavailable): s.begin(123,456,GOOD,SHA)
++            s.clear_quarantine(operator_approved=True)
++            self.assertEqual(s.snapshot()['status'],'unknown')
++            self.assertTrue(s.begin(123,456,GOOD,SHA))
++
++    def test_universe_missing_on_heartbeat_cannot_clear_interrupted_state(self):
++        with tempfile.TemporaryDirectory() as root:
++            s=SessionSupervisor(root)
++            op=s.begin(123,456,GOOD,SHA)
++            s.interrupt(op)
++            s.observe_presence(123,0,present=True)
++            self.assertEqual(s.snapshot()['target_universe_id'],456)
++            self.assertEqual(s.snapshot()['status'],'interrupted')
++            with self.assertRaises(SessionUnavailable): s.begin(123,0,GOOD,SHA)
++            with self.assertRaises(SessionUnavailable):
++                s.observe_presence(123,789,present=True)
++            self.assertEqual(s.snapshot()['status'],'interrupted')
++
++    def test_cannot_bypass_interrupted_state_by_switching_games(self):
++        with tempfile.TemporaryDirectory() as root:
++            s=SessionSupervisor(root)
++            op=s.begin(123,456,GOOD,SHA)
++            s.interrupt(op)
++            with self.assertRaises(SessionUnavailable):
++                s.observe_presence(789,999,present=True)
++            with self.assertRaises(SessionUnavailable):
++                s.begin(789,999,{'place_id':789,'universe_id':999,'job_id':'new-job-55'},SHA)
++            self.assertEqual(s.snapshot()['target_place_id'],123)
++            self.assertEqual(s.snapshot()['status'],'interrupted')
++
++    def test_restart_disarms_uncertain_execution(self):
++        with tempfile.TemporaryDirectory() as root:
++            s=SessionSupervisor(root)
++            s.begin(123,456,GOOD,SHA)
++            restarted=SessionSupervisor(root)
++            self.assertEqual(restarted.snapshot()['status'],'interrupted')
++            self.assertIsNone(restarted.snapshot()['active_operation'])
++            with self.assertRaises(SessionUnavailable): restarted.begin(123,456,GOOD,SHA)
++            with self.assertRaises(SessionUnavailable): restarted.clear_quarantine()
++
++    def test_invalid_state_fails_closed(self):
++        with tempfile.TemporaryDirectory() as root:
++            Path(root,'session_supervisor.json').write_text('{broken json')
++            s=SessionSupervisor(root)
++            self.assertEqual(s.snapshot()['status'],'quarantined')
++            with self.assertRaises(SessionUnavailable): s.begin(123,456,GOOD,SHA)
++            s.clear_quarantine(operator_approved=True)
++            self.assertEqual(s.snapshot()['status'],'unknown')
++
++    def test_fingerprint_requires_explicit_marker_and_job(self):
++        self.assertIsNone(parse_fingerprint('123 456 test-job-11'))
++        self.assertIsNone(parse_fingerprint('SB_SESSION_ID:123:456:'))
++        self.assertEqual(parse_fingerprint('bridge\\nSB_SESSION_ID:123:456:test-job-11'),GOOD)
++        self.assertFalse(same_session(GOOD,{**GOOD,'place_id':789}))
++        self.assertFalse(same_session(GOOD,None))
++
++    def test_human_report_not_automatically_accepted(self):
++        report=evaluate_feature({'feature_id':'f','status':'human_reported_pass_unconfirmed',
++                  'trial_summary':{'status':'consistent_observed_difference'}})
++        self.assertEqual(report['level'],'user_reported_pass')
++        self.assertFalse(report['behavior_verified'])
++
++class RecoveryTests(unittest.IsolatedAsyncioTestCase):
++    async def test_recovery_uses_bounded_read_only_probes(self):
++        with tempfile.TemporaryDirectory() as root:
++            s=SessionSupervisor(root,now=lambda:1000.0)
++            probe=AsyncMock(side_effect=[False,True])
++            ok=await s.restore_connectivity(123,456,probe,max_attempts=2,delay=0)
++            self.assertTrue(ok)
++            self.assertEqual(probe.await_count,2)
++            self.assertEqual(s.snapshot()['status'],'degraded')
++            self.assertEqual(s.snapshot()['last_verified_at'],0)
++
++    async def test_cooldown_and_quarantine_after_repeated_failures(self):
++        clock=[1000.0]
++        with tempfile.TemporaryDirectory() as root:
++            s=SessionSupervisor(root,now=lambda:clock[0],threshold=2,cooldown_seconds=30)
++            probe=AsyncMock(return_value=False)
++            self.assertFalse(await s.restore_connectivity(123,456,probe,max_attempts=2,delay=0))
++            self.assertEqual(probe.await_count,2)
++            with self.assertRaises(SessionUnavailable):
++                await s.restore_connectivity(123,456,probe,delay=0)
++            clock[0]=1031.0
++            self.assertFalse(await s.restore_connectivity(123,456,probe,max_attempts=1,delay=0))
++            self.assertEqual(s.snapshot()['status'],'quarantined')
++            clock[0]=5000
++            with self.assertRaises(SessionUnavailable):
++                await s.restore_connectivity(123,456,probe,delay=0)
++
++    async def test_cancelled_recovery_is_not_healthy(self):
++        with tempfile.TemporaryDirectory() as root:
++            s=SessionSupervisor(root)
++            async def cancelled():
++                raise asyncio.CancelledError
++            with self.assertRaises(asyncio.CancelledError):
++                await s.restore_connectivity(123,456,cancelled,delay=0)
++            self.assertEqual(s.snapshot()['status'],'interrupted')
++
++    async def test_pipeline_good_startup_requires_matching_job(self):
++        async def scenario(end_identity, expected_pass):
++            with tempfile.TemporaryDirectory() as root:
++                pipe=Pipeline(Config(data_dir=root),llm=object())
++                pipe._STARTUP_SETTLE_SECONDS=0; pipe._SOAK_SECONDS=0
++                mcp=AsyncMock();mcp.__aenter__.return_value=mcp
++                mcp.find_tool=lambda *a:a[0];mcp.arg_key=lambda *a:'code'
++                mcp.call_tool=AsyncMock(return_value='started')
++                with patch.object(pipe,'_mcp',return_value=mcp), \
++                     patch.object(pipe,'_select_client',AsyncMock(return_value=True)), \
++                     patch.object(pipe,'_probe_place',AsyncMock(return_value=True)), \
++                     patch.object(pipe,'_unload',AsyncMock()), \
++                     patch.object(pipe,'_snowy_state',AsyncMock(side_effect=[False,True])), \
++                     patch.object(pipe,'_console',AsyncMock(return_value=[])), \
++                     patch.object(pipe,'_gui_names',AsyncMock(side_effect=[[],['NewSnowyUI']])), \
++                     patch.object(pipe,'_read_only_feature_observation',AsyncMock(return_value='read-only')), \
++                     patch.object(pipe,'_session_fingerprint',AsyncMock(side_effect=[GOOD,end_identity])):
++                    ok,log=await pipe._verify('print(1)',GameRef(123,universe_id=456),[])
++                self.assertEqual(ok,expected_pass)
++                self.assertEqual(mcp.call_tool.await_count,1)
++                snap=pipe.sessions.snapshot()
++                self.assertEqual(snap['last_operation']['outcome'],
++                                 'startup_verified' if expected_pass else 'session_changed')
++                self.assertEqual(snap['status'], 'healthy' if expected_pass else 'interrupted')
++                self.assertTrue(any('behavior NOT verified' in msg for msg in log) if expected_pass
++                                else any('session identity changed' in msg for msg in log))
++        await scenario(GOOD,True)
++        await scenario({**GOOD,'job_id':'changed-job-22'},False)
++
++    async def test_unknown_outcome_blocks_preflight_before_model(self):
++        from pipeline import VerificationFailed
++        with tempfile.TemporaryDirectory() as root:
++            pipe=Pipeline(Config(data_dir=root),llm=object())
++            pipe.sessions.begin(123,456,GOOD,SHA)
++            restarted=Pipeline(Config(data_dir=root),llm=object())
++            with patch.object(restarted,'_mcp') as access:
++                with self.assertRaises(VerificationFailed) as cm:
++                    await restarted._bridge_preflight(GameRef(123,universe_id=456),[])
++                access.assert_not_called()
++            self.assertIn('manual review', ' '.join(cm.exception.log))
++
++    async def test_pipeline_refuses_to_execute_without_live_job(self):
++        with tempfile.TemporaryDirectory() as root:
++            pipe=Pipeline(Config(data_dir=root), llm=object())
++            mcp=AsyncMock(); mcp.__aenter__.return_value=mcp
++            mcp.find_tool=lambda *a:a[0];mcp.arg_key=lambda *a:'code'
++            mcp.call_tool=AsyncMock(return_value='fake')
++            with patch.object(pipe,'_mcp',return_value=mcp), \
++                 patch.object(pipe,'_select_client',AsyncMock(return_value=True)), \
++                 patch.object(pipe,'_probe_place',AsyncMock(return_value=True)), \
++                 patch.object(pipe,'_unload',AsyncMock()), \
++                 patch.object(pipe,'_snowy_state',AsyncMock(return_value=False)), \
++                 patch.object(pipe,'_console',AsyncMock(return_value=[])), \
++                 patch.object(pipe,'_gui_names',AsyncMock(return_value=[])):
++                ok,log=await pipe._verify('print(1)',GameRef(123),[])
++            self.assertFalse(ok)
++            self.assertIn('JobId unavailable', '\\n'.join(log))
++            # No call to any execute tool; only read-only identity query was sent.
++            self.assertEqual(mcp.call_tool.await_count,1)
++            self.assertNotEqual(pipe.sessions.snapshot()['status'],'healthy')
++
++if __name__=='__main__': unittest.main()
+--- a/tests/test_hardening.py
++++ b/tests/test_hardening.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import tempfile
+ import sys
+ import time
+ import unittest
+@@ -151,7 +152,9 @@
+         self.assertIn('model provider error', ctx.exception.log[1])
+ 
+     async def test_runtime_missing_gui_never_approved(self):
+-        pipe = Pipeline(Config(), llm=object())
++        data = tempfile.TemporaryDirectory()
++        self.addCleanup(data.cleanup)
++        pipe = Pipeline(Config(data_dir=data.name), llm=object())
+         bridge = MagicMock()
+         bridge.list_tools = AsyncMock(return_value=['execute-file'])
+         bridge.call_tool = AsyncMock(return_value='ok')
+@@ -164,7 +167,9 @@
+             pipe, '_probe_place', new=AsyncMock(return_value=True)
+         ), patch.object(pipe, '_snowy_state', new=AsyncMock(side_effect=[False, True])), patch.object(
+             pipe, '_gui_names', new=AsyncMock(side_effect=[['Main'], ['Main']])
+-        ), patch.object(pipe, '_console', new=AsyncMock(side_effect=[[], ['Example loaded'], ['Example loaded']])):
++        ), patch.object(pipe, '_console', new=AsyncMock(side_effect=[[], ['Example loaded'], ['Example loaded']])), patch.object(
++            pipe, '_session_fingerprint', new=AsyncMock(return_value={
++                'place_id':345, 'universe_id':999, 'job_id':'job-3456'})):
+             pipe._STARTUP_SETTLE_SECONDS = 0
+             pipe._SOAK_SECONDS = 0
+             passed, log = await pipe._verify(GOOD, GameRef(345, name='Example'), [])
+--- a/tests/test_production.py
++++ b/tests/test_production.py
+@@ -146,7 +146,9 @@
+                  patch.object(pipe, '_probe_place', new=AsyncMock(return_value=True)), \
+                  patch.object(pipe, '_console', new=AsyncMock(side_effect=[['boot'], ['boot'], ['boot']])), \
+                  patch.object(pipe, '_gui_names', new=AsyncMock(side_effect=[['other'], ['other','SnowyHub']])), \
+-                 patch.object(pipe, '_snowy_state', new=AsyncMock(return_value=False)):
++                 patch.object(pipe, '_snowy_state', new=AsyncMock(return_value=False)), \
++                 patch.object(pipe, '_session_fingerprint', new=AsyncMock(return_value={
++                     'place_id':123,'universe_id':888,'job_id':'job-1234'})):
+                 passed, details = await pipe._verify('print(1)', GameRef(123), [])
+             self.assertFalse(passed)
+             self.assertIn('unload hook not callable', ' '.join(details))
+--- a/tests/test_review_regressions.py
++++ b/tests/test_review_regressions.py
+@@ -424,6 +424,8 @@
+              patch.object(pipe,'_snowy_state',AsyncMock(return_value=False)), \
+              patch.object(pipe,'_console',AsyncMock(return_value=[])), \
+              patch.object(pipe,'_gui_names',AsyncMock(return_value=[])), \
++             patch.object(pipe,'_session_fingerprint', AsyncMock(return_value={
++                 'place_id':123, 'universe_id':456, 'job_id':'test-job-11'})), \
+              patch.object(pipe,'_unload',AsyncMock()) as unload:
+             task=asyncio.create_task(pipe._verify('print(1)',GameRef(123),[]))
+             await loaded.wait();task.cancel()
+--- a/SELF_HEALING_VERIFICATION_RELEASE_20261110.md
++++ b/SELF_HEALING_VERIFICATION_RELEASE_20261110.md
+@@ -0,0 +1,56 @@
++# ScriptBot — Self-Healing Session Manager + Verification Gate
++
++**Date:** 2026-11-10  
++**Baseline:** `scriptbot_gameplay_diagnostics_20261110.zip`  
++**Status:** offline-tested source upgrade. **Not live-verified with Roblox, UGPhone, Oracle VPS or Discord.**
++
++## What changed
++
++1. `session_supervisor.py`: persists a single selected-game supervisor state at `data/session_supervisor.json` with an atomic fsync + replace, including interrupted runs. Uses explicit `unknown`, `healthy`, `degraded`, `recovering`, `interrupted` and `quarantined` states. It does **not** store keys, script bodies, or raw bridge responses.
++2. `pipeline.py`: binds the **startup smoke test** to a pre- and post-test client-reported Roblox `PlaceId`, universe `GameId`, and `JobId`, plus the SHA-256 of the exact Lua source. If the game changes between execution and the end of the test, the result fails closed. An unavailable JobId blocks execution rather than guessing. A replay of an uncertain interrupted execution requires explicit operator acknowledgement.
++3. Preflight connectivity recovery: after a transient failure, retry at most `SESSION_RECOVERY_ATTEMPTS` fresh, read-only bridge checks with short exponential backoff and a persisted cooldown. No gameplay script, teleport, remote action or other non-idempotent command is automatically replayed. Missing bridge tool contracts and open circuit-breakers remain hard failures.
++4. Existing 15-second game-presence heartbeat records weak evidence only. Three missed observations (configurable) degrade the supervisor, **never** establish a game as working.
++5. `gameplay_verification.py`: deterministic evidence labels distinguish startup verification, reported human pass/fail, and read-only OFF/ON associations. No `behavior_verified` claim is emitted without authenticated game-specific telemetry. The `/featurediagnose` command shows the current evidence level.
++6. `/sessionhealth`: manager/owner-only snapshot. `/sessionreset ACKNOWLEDGE_UNKNOWN_OUTCOME`: manager/owner-only manual unblock when all ScriptBot runs are idle. A reset doesn't resume a script or verify it; the next check must re-establish identity.
++
++## What this does NOT do
++
++- It cannot automatically detect or repair all crashes inside Roblox or restore a closed UGPhone app without additional Android/bridge source and authority to launch it.
++- It does **not** prove gameplay feature behavior or server acceptance. Read-only stats, client-reported JobId, matching names, UI and console startup checks are not cryptographic proof. An instrumented server you control would be needed for that, with authenticated outcome evidence and controlled stimuli.
++- It does not make the third-party Roblox executor safe to run arbitrary untrusted generated code. Review the Lua and use a client/game you are authorized to test.
++- It is not a multi-instance distributed lock; run exactly one ScriptBot worker and confirm your systemd service prevents duplicate launches. If multiple instances can be active, add a database-backed lease or process lock before production.
++- It does not change the existing Lua queue logic, Android APK source, bridge, Cloudflare tunnel or service definitions.
++
++## Deployment (staged, not live)
++
++1. Back up your running installation. Preserve **all** of `.env`, `.venv`, `data/`, installed APK, bridge and tunnel, and avoid re-extracting the full ZIP over the production tree.
++2. Unzip this release into a **new staging directory**. Confirm it is derived from the 2026-11-10 gameplay-diagnostics baseline. If you updated your VPS meanwhile, first merge the newer changes and redo the tests. Never override a conflicting target.
++3. Review `REVIEW_DIFF.patch`. Run `python3 -m compileall -q .` and the staged test suite in a separate virtual environment. The provided `release_ops.py` manifest should reject any mismatch to the target baseline.
++4. While idle, run `python3 release_ops.py plan --target /actual/scriptbot/path`; compare hashes and run the existing guarded `deploy/deploy_release.sh` procedure. **Review the diff, backup target and service identity first.** The deploy script does not install an APK or a Node bridge.
++5. Ensure you have one ScriptBot process and a persistent writable `DATA_DIR`, where `session_supervisor.json` will be created. Check `/sessionhealth` and a previously working harmless script. Simulate a bridge disconnection and an app restart. A failed/unknown execution must remain blocked until reviewed and explicitly reset.
++6. After rolling out, check the same known-good game queue transition, selected-game switching, non-game executor rejection, Stop/cancel flow, and an exact-script startup verification. Do not turn on autonomous feature actions until your live acceptance checklist is complete.
++
++### Configuration (optional; defaults are enabled)
++
++```dotenv
++SESSION_SUPERVISOR_ENABLED=1
++SESSION_RECOVERY_THRESHOLD=3
++SESSION_RECOVERY_COOLDOWN=60
++SESSION_RECOVERY_ATTEMPTS=2
++```
++
++`SESSION_SUPERVISOR_ENABLED=0` disables the new gate and should be treated as a **diagnostic rollback only**, not production readiness. Do not use it to bypass a known unknown-outcome state. `/sessionreset ACKNOWLEDGE_UNKNOWN_OUTCOME` is an explicit operator acknowledgement, never an automatic retry.
++
++## Offline tests
++
++- `tests/` suite split into four non-overlapping offline batches due to an unrelated long-running test hang: **391 passed** before final targeted edits.
++- Post-patch targeted test group: **89 passed**, then newly expanded supervisor acceptance tests: **13 passed**.
++- Six top-level offline test files: **41 passed**.
++- Four test modules require unavailable `discord.py` or `lupa` runtime integrations, so those were not collected in this environment. Live provider/network probes (`test_llm.py`, `test_mcp.py`, `test_verify.py`) were not executed.
++- Offline tests simulate bridge and Roblox states; **they are not live Roblox verification**.
++
++## Quick operator commands
++
++`/sessionhealth` → read current target, missing heartbeats, recovery state, and last exact-script startup outcome.  
++`/featurediagnose 3` → inspect source/runtime diagnostic evidence for feature 3, not a guarantee.  
++`/sessionreset ACKNOWLEDGE_UNKNOWN_OUTCOME` → manually clear a quarantined/interrupted session after checking for partially executed game code.

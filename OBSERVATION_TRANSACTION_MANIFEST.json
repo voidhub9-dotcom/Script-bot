@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "baseline": "scriptbot_observation_reliability_20261109.zip",
+  "files": [
+    {
+      "path": "dynamic_outcomes.py",
+      "before_sha256": "8d580e907a24b197fa7774ddb3af68b8ecd8a79898e17a5a0476ca573130fa10",
+      "after_sha256": "b88bed0164a5f7929cec08d8188a0711b1cf24294422f7b1cf4c437e2f1399c6"
+    },
+    {
+      "path": "test_observation_transactions.py",
+      "before_sha256": null,
+      "after_sha256": "7f434757bd294ca039a4de4763c6ebcb59f8890bae7328faff368c459b37e745"
+    },
+    {
+      "path": "deploy/apply_transaction_update.py",
+      "before_sha256": null,
+      "after_sha256": "f488bdc54a74416a4b170c09d40c99bf5cf7d05a5278d77a096f0a6af4042571"
+    },
+    {
+      "path": "OBSERVATION_TRANSACTION_RELEASE.md",
+      "before_sha256": null,
+      "after_sha256": "9d3571e0795705b9c2962e2f489bd9e185c3b524c67307ca71f74e84bbaea446"
+    }
+  ]
+}

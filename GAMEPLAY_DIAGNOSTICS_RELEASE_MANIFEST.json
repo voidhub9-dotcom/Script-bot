@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "release": "2026-11-10 Gameplay Diagnostics",
+  "baseline_uploaded_name": "scriptbot_live_20261110_1355(1).zip",
+  "baseline_sha256": "8269367d91cf49af37b65912e0730c8a8c385b16a8da6d0f7d7e9f88678b4698",
+  "status": "offline-tested; live Roblox game and Android not tested",
+  "modified_or_new_files": {
+    "GAMEPLAY_DIAGNOSTICS_20261110.md": "564abdc03e58fd8ac1c1ccbb347e872c0aa2573a47782a933c822783dda11ee7",
+    "README.md": "d392b6e3876828d20af69fcb85da63f6858954662d401117d5dec93a842b4b9a",
+    "discord_app.py": "e682544e8d61bfdca1f95a1ad35d78844b0be29a4d732bc3ef4ff8ca4e0a72c7",
+    "dynamic_outcomes.py": "39b14107b466abb1fbc5e2ea0a4bc23b248b58fefadb1b7c6042b4653597dc4d",
+    "feature_diagnostics.py": "d3f7fabce78024e11c47c64f62211b86915e82e47caddde7cd8df17ba2313a15",
+    "feature_test_plans.py": "6f612c5e1a67f7a2cbe6eee98c697a718e27f2e8ec4ab1b3bafb9d144f8bcdc4",
+    "pipeline.py": "dfbf4fe3f950a68af23e6367fe8f935680e1690c30986f51cb2ae9eb5499b744",
+    "tests/test_feature_diagnostics.py": "a2a01f6afdf89e5e64e3c85975f94fc262bd77862a178a93d24d418fdc12d78a"
+  },
+  "removed_excluded_artifacts_count": 34,
+  "verification": {
+    "tests_in_tests_dir_passed": 380,
+    "root_tests_passed": 41,
+    "dependency_blocked_modules": 4,
+    "live_integration_tests_excluded": 3,
+    "python_compileall": "passed"
+  },
+  "preserved_baseline_files": 511
+}

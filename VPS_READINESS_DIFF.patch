@@ -1,0 +1,862 @@
+--- a/README.md
++++ b/README.md
+@@ -1,3 +1,14 @@
++## VPS readiness hardening (2026-11-10)
++
++See [VPS_READINESS_HARDENING_20261110.md](VPS_READINESS_HARDENING_20261110.md).
++On Linux, the bot holds a single-instance lock for its entire process lifetime;
++remote MCP transport must use HTTPS with a bridge token, or a local loopback URL.
++`python3 production_readiness.py --live` tests the MCP handshake and client-reported
++PlaceId/universe/JobId without executing gameplay actions. Managers may also run
++`/sessionhealth live:true`. An interrupted session cannot become runnable because
++of missed heartbeats or cancelled recovery backoff. **The APK/bridge were not modified
++or live-tested in this release.**
++
+ ## Session supervisor and gameplay verification gate (2026-11-10)
+ 
+ See [SELF_HEALING_VERIFICATION_RELEASE_20261110.md](SELF_HEALING_VERIFICATION_RELEASE_20261110.md).
+--- a/VPS_READINESS_HARDENING_20261110.md
++++ b/VPS_READINESS_HARDENING_20261110.md
+@@ -0,0 +1,79 @@
++# ScriptBot — VPS Readiness, Process Isolation & Safe Live Probe
++
++**Release:** 2026-11-10 (incremental on `scriptbot_self_healing_verification_20261110.zip`)  
++**Status:** offline-tested code; **not deployed or validated against your actual Oracle VPS, Cloudflare bridge, UGPhone, or Roblox server**.
++
++## Changes
++
++1. **Linux single-instance guard.** `instance_guard.py` holds a nonblocking `flock` on `DATA_DIR/.scriptbot-instance.lock` for the entire `bot.run(...)` lifetime. Another Python bot process sharing that data directory is rejected before initializing Discord. The lock is released automatically on process exit/SIGKILL; do not delete the lock file while ScriptBot is running. Different `DATA_DIR` paths are *not* mutually exclusive: configure one canonical `DATA_DIR` in your systemd service.
++2. **MCP transport safety at startup.** `bot.py` refuses remote plain HTTP, credentials embedded in the URL, and remote HTTPS with no configured bridge token. Loopback HTTP is allowed for a local bridge (`127.0.0.1`, `localhost`, `::1`). Keep the public Cloudflare connection HTTPS and private; do not put the bearer token into the URL.
++3. **Read-only VPS readiness check.** `production_readiness.py --live` opens an MCP session, requests its tool list, and uses `get-data-by-code` to read **only** `game.PlaceId`, `game.GameId` and `game.JobId`. It does not invoke the `execute` tool, change the selected MCP client, teleport, restart the APK, call a gameplay remote, or reset an interrupted operation. Wrong universe fails. A sibling gameplay place is accepted only when an explicit matching universe is supplied. The returned `JobId` is masked to a short SHA-256 tag; tokens, full JobId and raw bridge responses are never printed.
++4. **Discord `/sessionhealth live:true`.** Managers/owner can request the same live read-only check, with the saved state and explicit limitations. The default `/sessionhealth` remains a fast local-only report.
++5. **Critical supervisor correctness.** Repeated missed presence heartbeats no longer transform an **interrupted** state into **degraded**, which would have opened a path past the execution block. Starting execution while the supervisor is **recovering** is now forbidden. Cancellation during **retry backoff**, not just during a probe, ends in a persisted `interrupted` state that requires operator review.
++
++## Limitations and threat model
++
++- A successful probe means **client-reported identity is reachable**. It is *not* Roblox server-signed identity or proof that any gameplay feature worked.
++- The Python source ZIP still does **not** contain JoinKeeper/UGPhone Android source, the running Node MCP bridge, its production service configuration, or Cloudflare account credentials. Therefore it cannot recover a closed Android app or certify a live end-to-end workflow.
++- The lock protects Linux processes sharing the same `DATA_DIR` and filesystem. It is **not** a cross-host distributed lease; use a database-backed lease when deploying across multiple machines.
++- The read-only inspection tool runs a pure game-property expression in the connected client. The bridge implementation must be trusted to enforce tool separation, authentication, and correct client selection.
++- Local model spending controls remain a soft ceiling; configure a firm limit at your AI provider.
++- Third-party game automation is subject to platform rules. Test only clients/experiences where you are authorized to do so.
++
++## Stage and deploy (Oracle Linux)
++
++**Do not blindly overwrite the running source.** The patch's `REVIEW_PATCH_MANIFEST.json` includes SHA-256 hashes of the prior self-healing release and refuses drifted files. If your VPS changed since that release, merge explicitly and repeat tests before deployment.
++
++```bash
++# After uploading/extracting the *patch* ZIP to a new, separate staging directory
++cd /home/ubuntu/scriptbot-readiness-stage
++python3 release_ops.py plan --target /home/ubuntu/scriptbot
++
++# Confirm paths, inspect the manifest and diff, and back up the complete service first.
++# Run offline tests on staged full source, or on a separate staging copy of the live tree.
++sudo systemctl stop scriptbot
++python3 release_ops.py apply \
++  --target /home/ubuntu/scriptbot \
++  --backup "/home/ubuntu/scriptbot-backup-$(date +%Y%m%d-%H%M%S)" \
++  --confirm-service-stopped
++sudo systemctl start scriptbot
++sudo systemctl --no-pager status scriptbot
++
++cd /home/ubuntu/scriptbot
++python3 production_readiness.py --live
++python3 production_readiness.py --live --json --target-place YOUR_PLACE_ID --target-universe YOUR_UNIVERSE_ID
++```
++
++Replace placeholders and paths with your real installation. The `apply` command prints the backup path. Keep this path to roll back:
++
++```bash
++sudo systemctl stop scriptbot
++cd /home/ubuntu/scriptbot-readiness-stage
++python3 release_ops.py rollback \
++  --target /home/ubuntu/scriptbot \
++  --backup /home/ubuntu/scriptbot-backup-YYYYMMDD-HHMMSS \
++  --confirm-service-stopped
++sudo systemctl start scriptbot
++```
++
++## Live acceptance procedure (manual, not claimed complete)
++
++1. Before checking in with Roblox, run `python3 bot.py --check`. Make sure a second bot launched with the **same** `DATA_DIR` fails, while the main service stays running.
++2. Join an authorized Roblox test environment. Run `python3 production_readiness.py --live`, and compare its current place and universe to your target. A `READY_FOR_CONTROLLED_SMOKE_TEST` verdict is permission to **begin testing**, not a certification.
++3. From Discord run `/sessionhealth live:true`. Confirm the same game and no interrupted operation.
++4. Test a known-good startup script with a harmless UI in a controlled client. Verify that the exact script SHA-256 and JobId stay unchanged during startup; gameplay feature behavior remains **unverified** unless separately demonstrated with trustworthy evidence.
++5. Disconnect/reconnect the bridge while **idle**. Only read-only connectivity retries are automatic; gameplay actions must not be replayed.
++6. Simulate a session change while a test is in flight. The operation must end `interrupted` and refuse automatic retry. Observe it for at least three missed heartbeats to confirm it remains blocked. Manually investigate, then reset if appropriate.
++7. Stop the Python service while a verification is in progress, restart it, and confirm the interrupted operation is quarantined rather than repeated.
++8. Finally, test UGPhone app close/reopen and queue-to-gameplay flow using the **actual external APK/bridge stack**. Neither is simulated by this patch.
++
++**Pass criterion:** No unexpected second process, no unauthenticated transport, no execution after an unknown outcome, no false “behavior verified” status, correct game identity, and a successful measured rollback.
++
++## Offline tests
++
++```bash
++python3 -m compileall -q bot.py discord_app.py instance_guard.py production_readiness.py session_supervisor.py
++python3 -m pytest -q tests/test_instance_entrypoint.py tests/test_production_readiness.py tests/test_session_supervisor.py
++```
++
++The current environment lacks `discord.py` and `lupa` (so tests needing those modules have not run). Networked tests against your own bridge/UGPhone remain outstanding.
+--- a/bot.py
++++ b/bot.py
+@@ -41,6 +41,13 @@
+ def main(argv: list[str]) -> int:
+     load_env(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+     config = Config.from_env()
++    # Do not start a production bot that would transmit bridge credentials
++    # over a public non-TLS endpoint or expose an unauthenticated remote MCP.
++    from production_readiness import endpoint_issue
++    issue = endpoint_issue(config.mcp_url, config.mcp_token)
++    if issue:
++        print(f"config: insecure MCP_URL ({issue}); use local loopback or HTTPS with a token")
++        return 3
+     problems = config.validate()
+     if "--check" in argv:
+         return _check(config, problems)
+@@ -57,8 +64,17 @@
+     )
+     from discord_app import build_bot
+ 
+-    bot = build_bot(config)
+-    bot.run(config.discord_token, log_handler=None)
++    from instance_guard import InstanceAlreadyRunning, single_instance
++
++    try:
++        # Hold this for the bot's entire lifetime, including on_ready tasks
++        # and supervisor writes. Different DATA_DIR values are independent.
++        with single_instance(config.data_dir):
++            bot = build_bot(config)
++            bot.run(config.discord_token, log_handler=None)
++    except InstanceAlreadyRunning as exc:
++        LOG.error("ScriptBot refused duplicate startup: %s", exc)
++        return 2
+     return 0
+ 
+ 
+--- a/discord_app.py
++++ b/discord_app.py
+@@ -2759,7 +2759,7 @@
+ 
+     @bot.hybrid_command(name='sessionhealth',
+                         description='Read-only session supervisor and latest startup check.')
+-    async def sessionhealth(ctx: commands.Context) -> None:
++    async def sessionhealth(ctx: commands.Context, live: bool = False) -> None:
+         if ctx.guild and not (ctx.author.guild_permissions.manage_guild or
+                               await bot.is_owner(ctx.author)):
+             await ctx.send('Only the server manager or bot owner can inspect session recovery state.',
+@@ -2777,6 +2777,27 @@
+                    f"Operation in progress: **{'yes' if current else 'no'}**\n"
+                    f"Last problem: {str(data.get('last_error') or 'none')[:180]}\n"
+                    "Presence is not gameplay verification; interrupted actions are never automatically replayed.")
++        if live:
++            # Explicit read-only health probe: never call execute, teleport,
++            # client selection, reset, or any other gameplay mutation.
++            await ctx.defer(ephemeral=True)
++            from production_readiness import probe_bridge, saved_state, overall
++            snapshot = saved_state(bot.config.data_dir)
++            bridge = await probe_bridge(
++                bot.config,
++                target_place=snapshot['target_place_id'],
++                target_universe=snapshot['target_universe_id'],
++                timeout=10.0,
++            )
++            assessment = overall(snapshot, bridge)
++            summary += (f"\n\n**Live read-only bridge check**\n"
++                        f"Verdict: `{assessment['result']}`\n"
++                        f"Transport: `{bridge['transport']}`\n"
++                        f"Inspection: `{bridge['inspection_contract']}`\n"
++                        f"Current identity: `{bridge['identity']}`\n"
++                        f"Observed place: `{bridge['place_id']}`\n"
++                        f"Reason: `{bridge['reason'] or 'none'}`\n"
++                        "JobId/client identity is not server-authenticated gameplay proof.")
+         await ctx.send(view=v2_text('ScriptBot Session Supervisor', summary), ephemeral=True)
+ 
+     @bot.hybrid_command(name='sessionreset',
+--- a/instance_guard.py
++++ b/instance_guard.py
+@@ -0,0 +1,58 @@
++"""Fail-closed, process-lifetime single-instance guard for an Oracle Linux VPS.
++
++The supervisor state is a single-writer file, not a distributed database.
++Hold an advisory Linux flock for the ENTIRE bot lifetime. No PID-only locks:
++those can become stale after SIGKILL or an unclean system reboot.
++"""
++from __future__ import annotations
++
++from contextlib import contextmanager
++import os
++from pathlib import Path
++import stat
++from typing import Iterator
++
++
++class InstanceAlreadyRunning(RuntimeError):
++    """The data directory already has an active ScriptBot writer."""
++
++
++@contextmanager
++def single_instance(data_dir: str | os.PathLike[str]) -> Iterator[Path]:
++    """Prevent two ScriptBot processes using the same DATA_DIR.
++
++    Lock files may persist after a crash. A released flock is reusable, so
++    deleting or editing the file is unnecessary and dangerous while running.
++    Linux-only by design; refuse rather than silently dropping the guard.
++    """
++    try:
++        import fcntl
++    except ImportError as exc:
++        raise RuntimeError("single-instance protection requires Linux/Unix flock") from exc
++
++    root = Path(data_dir)
++    root.mkdir(parents=True, exist_ok=True)
++    path = root / ".scriptbot-instance.lock"
++    flags = os.O_RDWR | os.O_CREAT
++    if hasattr(os, 'O_CLOEXEC'):
++        flags |= os.O_CLOEXEC
++    if hasattr(os, 'O_NOFOLLOW'):
++        flags |= os.O_NOFOLLOW
++    fd = os.open(path, flags, 0o600)
++    try:
++        if not stat.S_ISREG(os.fstat(fd).st_mode):
++            raise RuntimeError("unsafe non-regular ScriptBot instance lock")
++        try:
++            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except BlockingIOError as exc:
++            raise InstanceAlreadyRunning(
++                "another ScriptBot process already holds the DATA_DIR lock; "
++                "stop the other service before starting this one"
++            ) from exc
++        os.ftruncate(fd, 0)
++        os.write(fd, f"pid={os.getpid()}\n".encode('ascii'))
++        os.fsync(fd)
++        yield path
++    finally:
++        # Closing releases the advisory lock even after Python raises.
++        os.close(fd)
+--- a/production_readiness.py
++++ b/production_readiness.py
+@@ -0,0 +1,227 @@
++"""Read-only acceptance probe for ScriptBot's Oracle VPS/UGPhone bridge.
++
++Usage:
++  python3 production_readiness.py --live
++  python3 production_readiness.py --live --target-place 123 --target-universe 456 --json
++
++This NEVER selects clients, fires gameplay remotes, executes a saved script,
++teleports, resets supervisor state, or launches Android/Roblox. The optional
++code-inspection query ONLY reads game.PlaceId, game.GameId and game.JobId.
++JobId is client-reported metadata, not authoritative server-side proof.
++"""
++from __future__ import annotations
++
++import argparse
++import asyncio
++import hashlib
++import json
++from pathlib import Path
++from typing import Any
++from urllib.parse import urlsplit
++
++from config import Config, load_env
++from session_supervisor import parse_fingerprint
++
++_READ_IDENTITY = ('return "SB_SESSION_ID:"..tostring(game.PlaceId)..":"..'
++                  'tostring(game.GameId)..":"..tostring(game.JobId)')
++_UNSAFE = {"interrupted", "quarantined", "recovering"}
++
++
++def endpoint_issue(url: str, token: str) -> str | None:
++    """Never send credentials over non-TLS public connections."""
++    try:
++        parts = urlsplit(url)
++        scheme = parts.scheme.lower()
++        host = (parts.hostname or '').lower()
++        if parts.username or parts.password or parts.fragment:
++            return "bridge_url_contains_credentials_or_fragment"
++        if scheme not in ('http', 'https') or not host:
++            return "invalid_bridge_url"
++        if scheme == 'http' and host not in ('127.0.0.1', 'localhost', '::1'):
++            return "non_tls_remote_bridge"
++        if host not in ('127.0.0.1', 'localhost', '::1') and not token:
++            return "remote_bridge_without_token"
++    except ValueError:
++        return "invalid_bridge_url"
++    return None
++
++
++def _read_json(path: Path) -> dict[str, Any] | None:
++    try:
++        obj = json.loads(path.read_text(encoding='utf-8'))
++        return obj if isinstance(obj, dict) else None
++    except (OSError, ValueError, UnicodeError):
++        return None
++
++
++def _nonnegative_int(value: Any) -> int:
++    try:
++        result = int(value)
++        return result if result > 0 else 0
++    except (TypeError, ValueError, OverflowError):
++        return 0
++
++
++def saved_state(data_dir: str | Path, *, target_place: int = 0,
++                target_universe: int = 0) -> dict[str, Any]:
++    """Read files WITHOUT instantiating SessionSupervisor or writing to data/."""
++    root = Path(data_dir)
++    selected_path = root / 'selected-game.json'
++    stored = _read_json(selected_path) or {}
++    place = target_place or _nonnegative_int(stored.get('placeId'))
++    universe = target_universe or _nonnegative_int(stored.get('universeId'))
++    state_path = root / 'session_supervisor.json'
++    state = _read_json(state_path) if state_path.exists() else None
++    if state_path.exists() and (state is None or state.get('schema') != 1):
++        status = 'invalid'
++        active = True  # invalid state is NOT permission to proceed
++    else:
++        status = str((state or {}).get('status') or 'not_initialized')
++        active = bool((state or {}).get('active_operation'))
++    if status not in {'unknown','healthy','degraded','recovering','quarantined',
++                      'interrupted','not_initialized'}:
++        status = 'invalid'
++        active = True
++    persisted_place = _nonnegative_int((state or {}).get('target_place_id'))
++    persisted_universe = _nonnegative_int((state or {}).get('target_universe_id'))
++    # A selected-game request can get ahead of the last recorded supervisor
++    # target. This is NOT confirmation that the new game has been adopted.
++    mismatch = bool(state and persisted_place and place and persisted_place != place)
++    mismatch |= bool(state and persisted_universe and universe and persisted_universe != universe)
++    return {
++        'target_place_id': place,
++        'target_universe_id': universe,
++        'supervisor_status': status,
++        'active_operation': active,
++        'manual_review_required': status in _UNSAFE or status == 'invalid' or active,
++        'selection_pending_revalidation': mismatch,
++    }
++
++
++async def probe_bridge(config: Config, *, target_place: int = 0,
++                       target_universe: int = 0, timeout: float = 12.0,
++                       client_factory=None) -> dict[str, Any]:
++    """Query the current MCP client without taking ANY side-effecting action.
++
++    A missing or invalid JobId, changing place, or partial tool contract is a
++    failure, not a reason to call an execute or client-selection tool.
++    """
++    report: dict[str, Any] = {
++        'transport': 'not_checked', 'inspection_contract': 'not_checked',
++        'identity': 'unavailable', 'place_id': None, 'universe_id': None,
++        'session_tag': None, 'reason': None, 'bridge_ready': False,
++        'evidence': 'client_reported_only',
++    }
++    issue = endpoint_issue(config.mcp_url, config.mcp_token)
++    if issue:
++        report['reason'] = issue
++        return report
++    if client_factory is None:
++        from mcp_client import MCPClient
++        client_factory = MCPClient
++    async def once():
++        async with client_factory(config.mcp_url, config.mcp_token,
++                                  timeout=max(2, min(12, int(timeout)))) as mcp:
++            report['transport'] = 'connected'
++            await mcp.list_tools()
++            tool = mcp.find_tool('get-data-by-code', 'data-by-code')
++            key = mcp.arg_key(tool, 'code', 'source', 'script') if tool else None
++            if not tool or not key:
++                report['inspection_contract'] = 'missing'
++                report['reason'] = 'read_only_inspection_tool_unavailable'
++                return
++            report['inspection_contract'] = 'available'
++            raw = await mcp.call_tool(tool, {key: _READ_IDENTITY})
++            if str(raw).lstrip().startswith('ERROR:'):
++                report['reason'] = 'inspection_returned_error'
++                return
++            identity = parse_fingerprint(str(raw))
++            if not identity:
++                report['reason'] = 'session_fingerprint_unavailable'
++                return
++            report['place_id'] = identity['place_id']
++            report['universe_id'] = identity['universe_id']
++            # Deliberately do not expose raw JobId, auth, or bridge response.
++            report['session_tag'] = hashlib.sha256(
++                identity['job_id'].encode('utf-8')).hexdigest()[:12]
++            if target_universe and identity['universe_id'] != int(target_universe):
++                report['identity'] = 'wrong_universe'
++                report['reason'] = 'connected_to_other_universe'
++            elif target_place and identity['place_id'] != int(target_place):
++                if target_universe and identity['universe_id'] == int(target_universe):
++                    report['identity'] = 'same_universe_other_place'
++                    report['bridge_ready'] = True
++                else:
++                    report['identity'] = 'wrong_place'
++                    report['reason'] = 'connected_to_other_place'
++            else:
++                report['identity'] = 'matched'
++                report['bridge_ready'] = True
++    try:
++        await asyncio.wait_for(once(), timeout=max(2.0, min(float(timeout), 30.0)))
++    except asyncio.TimeoutError:
++        report['reason'] = 'bridge_probe_timed_out'
++    except Exception as exc:
++        # Never include raw exception strings (potential auth/body disclosure).
++        report['reason'] = ('bridge_protocol_failure' if exc.__class__.__name__ == 'MCPError'
++                            else 'bridge_connection_failed')
++    return report
++
++
++def overall(state: dict[str, Any], bridge: dict[str, Any] | None) -> dict[str, Any]:
++    if state['manual_review_required']:
++        result = 'BLOCKED_MANUAL_REVIEW'
++    elif state.get('selection_pending_revalidation'):
++        result = 'SELECTION_PENDING_REVALIDATION'
++    elif bridge is None:
++        result = 'LIVE_PROBE_NOT_RUN'
++    elif not bridge['bridge_ready']:
++        result = 'NOT_READY'
++    elif state['target_place_id'] <= 0:
++        result = 'NO_SELECTED_GAME'
++    else:
++        result = 'READY_FOR_CONTROLLED_SMOKE_TEST'
++    return {'result': result, 'supervisor': state, 'bridge': bridge,
++            'limitations': ['no APK/process restart verification',
++                            'no server-authenticated gameplay confirmation',
++                            'no script execution was attempted']}
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(description='Read-only ScriptBot bridge and session diagnostics')
++    parser.add_argument('--live', action='store_true', help='probe MCP bridge using read-only inspection')
++    parser.add_argument('--json', action='store_true', help='emit JSON without tokens or raw JobId')
++    parser.add_argument('--target-place', type=int, default=0)
++    parser.add_argument('--target-universe', type=int, default=0)
++    parser.add_argument('--timeout', type=float, default=12.0)
++    parser.add_argument('--data-dir', default=None)
++    args = parser.parse_args(argv)
++    if args.target_place < 0 or args.target_universe < 0:
++        parser.error('target IDs must not be negative')
++    load_env(Path(__file__).resolve().parent / '.env')
++    cfg = Config.from_env()
++    state = saved_state(args.data_dir or cfg.data_dir,
++                        target_place=args.target_place,target_universe=args.target_universe)
++    bridge = asyncio.run(probe_bridge(cfg,
++                    target_place=state['target_place_id'],
++                    target_universe=state['target_universe_id'],
++                    timeout=args.timeout)) if args.live else None
++    result = overall(state, bridge)
++    if args.json:
++        print(json.dumps(result, indent=2, sort_keys=True))
++    else:
++        print('ScriptBot production readiness:', result['result'])
++        print('Supervisor:', state['supervisor_status'],
++              '(manual review required)' if state['manual_review_required'] else '')
++        print('Selected place:', state['target_place_id'], 'universe:',state['target_universe_id'])
++        if bridge:
++            print('Bridge:', bridge['transport'], '| inspection:',bridge['inspection_contract'],
++                  '| identity:',bridge['identity'], '| reason:',bridge['reason'] or 'none')
++            print('Observed place:',bridge['place_id'], '| universe:',bridge['universe_id'],
++                  '| session tag:',bridge['session_tag'])
++        print('No gameplay action executed; a live integration test is still required.')
++    return 0 if result['result'] == 'READY_FOR_CONTROLLED_SMOKE_TEST' else 1
++
++
++if __name__ == '__main__':
++    raise SystemExit(main())
+--- a/session_supervisor.py
++++ b/session_supervisor.py
+@@ -166,7 +166,7 @@
+                 # We do not promote from degraded to healthy based on labels.
+             elif present is False:
+                 self._state['heartbeat_misses'] += 1
+-                if self._state['heartbeat_misses'] >= self.threshold and self._state['status'] not in ('quarantined','recovering'):
++                if self._state['heartbeat_misses'] >= self.threshold and self._state['status'] not in ('quarantined','interrupted','recovering'):
+                     self._state['status'] = 'degraded'
+                     self._state['last_error'] = 'client missing from repeated presence observations'
+             self._save()
+@@ -187,8 +187,8 @@
+             known_universe = self._state['target_universe_id']
+             if known_universe > 0 and int(fingerprint.get('universe_id', 0)) != known_universe:
+                 raise SessionUnavailable('fingerprint differs from selected game universe')
+-            if self._corrupt or self._state['status'] in ('quarantined', 'interrupted'):
+-                raise SessionUnavailable('session quarantined or interrupted; operator must review and reset')
++            if self._corrupt or self._state['status'] in ('quarantined', 'interrupted', 'recovering'):
++                raise SessionUnavailable('session quarantined, interrupted or recovering; execution blocked')
+             if self._state['active_operation']:
+                 raise SessionUnavailable('another operation has uncertain outcome')
+             operation_id = uuid4().hex
+@@ -256,37 +256,43 @@
+                     raise SessionUnavailable('recovery already running or in cooldown')
+                 self._state['status'] = 'recovering'
+                 self._save()
+-            for attempt in range(max(1,min(max_attempts,3))):
+-                try:
+-                    ready = await probe()
+-                except asyncio.CancelledError:
+-                    with self._lock:
++            try:
++                attempts = max(1, min(int(max_attempts), 3))
++                for attempt in range(attempts):
++                    try:
++                        ready = await probe()
++                    except Exception:
++                        # Unknown probe exception is NOT permission to mark healthy.
++                        ready = False
++                    if ready is True:
++                        with self._lock:
++                            # A read-only probe is not a completed startup verification.
++                            self._state['status'] = 'degraded'
++                            self._state['last_error'] = 'bridge restored; new script verification required'
++                            self._state['recovery_failures'] = 0
++                            self._state['retry_after'] = 0.0
++                            self._save()
++                        return True
++                    if attempt < attempts - 1:
++                        # Cancellation can occur HERE as well as during probe().
++                        await asyncio.sleep(max(0.0, min(delay * (2**attempt), 2.0)))
++                with self._lock:
++                    self._state['recovery_failures'] += 1
++                    failures = self._state['recovery_failures']
++                    self._state['status'] = 'quarantined' if failures >= self.threshold else 'degraded'
++                    self._state['retry_after'] = self._now() + min(self.cooldown * (2 ** (failures-1)), 3600.0)
++                    self._state['last_error'] = 'read-only bridge revalidation failed; no scripts replayed'
++                    self._save()
++                return False
++            except BaseException:
++                # Never strand the persisted state in 'recovering'. This also
++                # handles shutdown/cancellation during exponential backoff.
++                with self._lock:
++                    if self._state['status'] == 'recovering':
+                         self._state['status'] = 'interrupted'
+-                        self._state['last_error'] = 'connectivity check cancelled'
++                        self._state['last_error'] = 'recovery interrupted; operator review required'
+                         self._save()
+-                    raise
+-                except Exception:
+-                    # Unknown probe exception is not a reason to mark healthy.
+-                    ready = False
+-                if ready is True:
+-                    with self._lock:
+-                        # A successful read-only probe is not a completed startup verification.
+-                        self._state['status'] = 'degraded'
+-                        self._state['last_error'] = 'bridge restored; new script verification required'
+-                        self._state['recovery_failures'] = 0
+-                        self._state['retry_after'] = 0.0
+-                        self._save()
+-                    return True
+-                if attempt < max_attempts-1:
+-                    await asyncio.sleep(max(0.0,min(delay*(2**attempt),2.0)))
+-            with self._lock:
+-                self._state['recovery_failures'] += 1
+-                failures = self._state['recovery_failures']
+-                self._state['status'] = 'quarantined' if failures >= self.threshold else 'degraded'
+-                self._state['retry_after'] = self._now() + min(self.cooldown * (2 ** (failures-1)), 3600.0)
+-                self._state['last_error'] = 'read-only bridge revalidation failed; no scripts replayed'
+-                self._save()
+-            return False
++                raise
+ 
+     def clear_quarantine(self, *, operator_approved: bool = False) -> None:
+         if not operator_approved:
+--- a/tests/test_instance_entrypoint.py
++++ b/tests/test_instance_entrypoint.py
+@@ -0,0 +1,49 @@
++"""Entrypoint safety: the guard is held before constructing Discord bot."""
++from __future__ import annotations
++
++import tempfile
++import types
++import unittest
++from unittest.mock import MagicMock, patch
++
++import bot
++from config import Config
++from instance_guard import single_instance
++
++
++class EntrypointTests(unittest.TestCase):
++    def test_refuses_second_process_before_discord_setup(self):
++        with tempfile.TemporaryDirectory() as root:
++            build=MagicMock()
++            fake=types.SimpleNamespace(build_bot=build)
++            cfg=Config(data_dir=root,discord_token='fake',openrouter_key='fake')
++            with single_instance(root), patch.object(bot.Config,'from_env',return_value=cfg), \
++                patch.dict('sys.modules',{'discord_app':fake}), \
++                patch.object(bot,'load_env'):
++                self.assertEqual(bot.main([]),2)
++                build.assert_not_called()
++
++    def test_lock_held_while_bot_runs(self):
++        from instance_guard import InstanceAlreadyRunning
++        with tempfile.TemporaryDirectory() as root:
++            cfg=Config(data_dir=root,discord_token='fake',openrouter_key='fake')
++            seen=[]
++            def run(*args,**kwargs):
++                with self.assertRaises(InstanceAlreadyRunning):
++                    with single_instance(root): pass
++                seen.append('locked')
++            fake_bot=types.SimpleNamespace(run=run)
++            fake=types.SimpleNamespace(build_bot=lambda cfg:fake_bot)
++            with patch.object(bot.Config,'from_env',return_value=cfg), \
++                patch.dict('sys.modules',{'discord_app':fake}), \
++                patch.object(bot,'load_env'):
++                self.assertEqual(bot.main([]),0)
++            self.assertEqual(seen,['locked'])
++            with single_instance(root): pass
++
++    def test_insecure_remote_mcp_prevents_startup(self):
++        with tempfile.TemporaryDirectory() as root:
++            cfg=Config(data_dir=root,discord_token='fake',openrouter_key='fake',
++                       mcp_url='http://public.example/mcp',mcp_token='secret')
++            with patch.object(bot.Config,'from_env',return_value=cfg), patch.object(bot,'load_env'):
++                self.assertEqual(bot.main([]),3)
+--- a/tests/test_production_readiness.py
++++ b/tests/test_production_readiness.py
+@@ -0,0 +1,247 @@
++from __future__ import annotations
++import asyncio
++
++import json
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import AsyncMock
++
++from config import Config
++from instance_guard import InstanceAlreadyRunning, single_instance
++from production_readiness import endpoint_issue, saved_state, probe_bridge, overall
++
++
++class SingleInstanceTests(unittest.TestCase):
++    def test_second_writer_refused_and_stale_lock_reusable(self):
++        with tempfile.TemporaryDirectory() as root:
++            with single_instance(root):
++                with self.assertRaises(InstanceAlreadyRunning):
++                    with single_instance(root):
++                        self.fail('duplicate process got lock')
++            # File persists, but flock is released.
++            with single_instance(root):
++                self.assertTrue((Path(root)/'.scriptbot-instance.lock').exists())
++
++    def test_other_process_refused(self):
++        with tempfile.TemporaryDirectory() as root:
++            with single_instance(root):
++                script = ("import sys;from instance_guard import single_instance,InstanceAlreadyRunning;"
++                          "\ntry:\n with single_instance(sys.argv[1]):pass\n"
++                          "except InstanceAlreadyRunning:sys.exit(7)\n")
++                p=subprocess.run([sys.executable,'-c',script,root],capture_output=True,
++                                 text=True,timeout=6,cwd=str(Path(__file__).resolve().parents[1]))
++                self.assertEqual(p.returncode,7,p.stderr)
++
++    def test_lock_file_symlink_rejected(self):
++        with tempfile.TemporaryDirectory() as root:
++            Path(root,'.scriptbot-instance.lock').symlink_to(Path(root,'target'))
++            with self.assertRaises(OSError):
++                with single_instance(root):pass
++
++
++class ReadinessTests(unittest.TestCase):
++    def test_remote_bridge_must_use_tls_auth(self):
++        self.assertEqual(endpoint_issue('http://some-public-host.example/mcp','x'),
++                         'non_tls_remote_bridge')
++        self.assertEqual(endpoint_issue('https://some-public-host.example/mcp',''),
++                         'remote_bridge_without_token')
++        self.assertIsNone(endpoint_issue('http://127.0.0.1:16384/mcp',''))
++        self.assertIsNone(endpoint_issue('https://some-public-host.example/mcp','secret'))
++        self.assertIsNotNone(endpoint_issue('https://u:p@some-public-host.example/mcp','token'))
++
++    def test_invalid_and_interrupted_state_block(self):
++        with tempfile.TemporaryDirectory() as root:
++            path=Path(root,'session_supervisor.json')
++            path.write_text('{oops')
++            state=saved_state(root,target_place=123)
++            self.assertTrue(state['manual_review_required'])
++            self.assertEqual(overall(state, {'bridge_ready':True})['result'], 'BLOCKED_MANUAL_REVIEW')
++            path.write_text(json.dumps({'schema':1,'status':'interrupted','active_operation':None}))
++            self.assertTrue(saved_state(root)['manual_review_required'])
++            path.write_text(json.dumps({'schema':1,'status':'healthy','active_operation':{'id':'x'}}))
++            self.assertTrue(saved_state(root)['manual_review_required'])
++
++    def test_does_not_change_saved_file(self):
++        with tempfile.TemporaryDirectory() as root:
++            path=Path(root,'session_supervisor.json')
++            body=json.dumps({'schema':1,'status':'healthy','active_operation':None})
++            path.write_text(body)
++            state=saved_state(root)
++            self.assertEqual(path.read_text(),body)
++            self.assertEqual(state['supervisor_status'],'healthy')
++
++
++class BridgeProbeTests(unittest.IsolatedAsyncioTestCase):
++    @staticmethod
++    def make_factory(reply,tool=True):
++        class Fake:
++            def __init__(self,*args,**kwargs):
++                self.call_tool=AsyncMock(return_value=reply)
++            async def __aenter__(self):return self
++            async def __aexit__(self,*args):pass
++            async def list_tools(self):return ['get-data-by-code'] if tool else []
++            def find_tool(self,*args):return 'get-data-by-code' if tool else None
++            def arg_key(self,*args):return 'code' if tool else None
++        return Fake
++
++    async def test_good_identity_is_not_claimed_as_behavior_verified(self):
++        cfg=Config(mcp_url='http://127.0.0.1:16384/mcp')
++        report=await probe_bridge(cfg,target_place=123,target_universe=456,
++                         client_factory=self.make_factory('SB_SESSION_ID:123:456:jobid12345'))
++        self.assertTrue(report['bridge_ready'])
++        self.assertEqual(report['identity'],'matched')
++        self.assertNotIn('jobid12345',json.dumps(report))
++        self.assertEqual(report['evidence'],'client_reported_only')
++
++    async def test_sibling_same_universe_is_not_wrong_game(self):
++        cfg=Config(mcp_url='http://127.0.0.1:16384/mcp')
++        report=await probe_bridge(cfg,target_place=123,target_universe=456,
++                         client_factory=self.make_factory('SB_SESSION_ID:789:456:jobid12345'))
++        self.assertTrue(report['bridge_ready'])
++        self.assertEqual(report['identity'],'same_universe_other_place')
++        report=await probe_bridge(cfg,target_place=123,target_universe=0,
++                         client_factory=self.make_factory('SB_SESSION_ID:789:456:jobid12345'))
++        self.assertFalse(report['bridge_ready'])
++
++    async def test_wrong_universe_blocks(self):
++        cfg=Config(mcp_url='http://127.0.0.1:16384/mcp')
++        report=await probe_bridge(cfg,target_place=123,target_universe=456,
++                         client_factory=self.make_factory('SB_SESSION_ID:123:789:jobid12345'))
++        self.assertFalse(report['bridge_ready'])
++        self.assertEqual(report['identity'],'wrong_universe')
++
++    async def test_missing_contract_never_calls_tool(self):
++        cfg=Config(mcp_url='http://127.0.0.1:16384/mcp')
++        factory=self.make_factory('SB_SESSION_ID:123:456:jobid12345',tool=False)
++        report=await probe_bridge(cfg,client_factory=factory)
++        self.assertEqual(report['inspection_contract'],'missing')
++        self.assertFalse(report['bridge_ready'])
++
++    async def test_bad_jobid_never_promoted(self):
++        cfg=Config(mcp_url='http://127.0.0.1:16384/mcp')
++        report=await probe_bridge(cfg,client_factory=self.make_factory('SB_SESSION_ID:123:456:'))
++        self.assertFalse(report['bridge_ready'])
++        self.assertEqual(report['identity'],'unavailable')
++
++    async def test_block_remote_url_before_contact(self):
++        cfg=Config(mcp_url='http://public.example/mcp',mcp_token='secret')
++        def factory(*a,**kw):
++            self.fail('must not connect to insecure URL')
++        report=await probe_bridge(cfg,client_factory=factory)
++        self.assertEqual(report['reason'],'non_tls_remote_bridge')
++
++class SupervisorSafetyRegressionTests(unittest.IsolatedAsyncioTestCase):
++    async def test_heartbeat_misses_never_clear_interruption(self):
++        from session_supervisor import SessionSupervisor, SessionUnavailable
++        import hashlib
++        with tempfile.TemporaryDirectory() as root:
++            s=SessionSupervisor(root,threshold=2)
++            good={'place_id':123,'universe_id':456,'job_id':'jobid12345'}
++            op=s.begin(123,456,good,hashlib.sha256(b'print(1)').hexdigest())
++            s.interrupt(op)
++            for _ in range(4):
++                s.observe_presence(123,456,present=False)
++            self.assertEqual(s.snapshot()['status'],'interrupted')
++            with self.assertRaises(SessionUnavailable):
++                s.begin(123,456,good,hashlib.sha256(b'print(1)').hexdigest())
++
++    async def test_begin_refused_during_recovery(self):
++        from session_supervisor import SessionSupervisor, SessionUnavailable
++        import hashlib
++        with tempfile.TemporaryDirectory() as root:
++            s=SessionSupervisor(root)
++            started=asyncio.Event()
++            release=asyncio.Event()
++            async def hold_probe():
++                started.set()
++                await release.wait()
++                return True
++            task=asyncio.create_task(s.restore_connectivity(123,456,hold_probe,delay=0))
++            await started.wait()
++            self.assertEqual(s.snapshot()['status'],'recovering')
++            with self.assertRaises(SessionUnavailable):
++                s.begin(123,456,{'place_id':123,'universe_id':456,'job_id':'jobid12345'},
++                        hashlib.sha256(b'print(1)').hexdigest())
++            release.set()
++            self.assertTrue(await task)
++
++    async def test_cancel_during_backoff_never_leaves_recovering(self):
++        from session_supervisor import SessionSupervisor
++        with tempfile.TemporaryDirectory() as root:
++            s=SessionSupervisor(root)
++            first=asyncio.Event()
++            async def not_ready():
++                first.set()
++                return False
++            task=asyncio.create_task(s.restore_connectivity(123,456,not_ready,
++                                                             max_attempts=2,delay=1.8))
++            await first.wait()
++            await asyncio.sleep(0.01)
++            task.cancel()
++            with self.assertRaises(asyncio.CancelledError):
++                await task
++            self.assertEqual(s.snapshot()['status'],'interrupted')
++            restarted=SessionSupervisor(root)
++            self.assertEqual(restarted.snapshot()['status'],'interrupted')
++
++class RealMCPTransportIntegrationTests(unittest.IsolatedAsyncioTestCase):
++    async def test_actual_http_handshake_calls_only_read_only_probe(self):
++        from aiohttp import web
++        calls=[]
++        async def handler(request):
++            request_data=await request.json()
++            method=request_data.get('method')
++            calls.append(method)
++            if method=='notifications/initialized':
++                return web.Response(status=202)
++            if method=='initialize':
++                payload={'protocolVersion':'2025-06-18', 'serverInfo':{'name':'offline-stub','version':'1.0'}}
++            elif method=='tools/list':
++                payload={'tools':[{'name':'get-data-by-code',
++                                   'inputSchema':{'properties':{'code':{'type':'string'}}}}]}
++            elif method=='tools/call':
++                self.assertEqual(request_data['params']['name'],'get-data-by-code')
++                submitted=request_data['params']['arguments']['code']
++                self.assertIn('game.PlaceId',submitted)
++                self.assertIn('game.JobId',submitted)
++                self.assertNotIn('FireServer',submitted)
++                payload={'content':[{'type':'text','text':'SB_SESSION_ID:123:456:jobid12345'}]}
++            else:
++                return web.Response(status=400)
++            return web.json_response({'jsonrpc':'2.0','id':request_data['id'],'result':payload})
++        app=web.Application()
++        app.router.add_post('/mcp',handler)
++        runner=web.AppRunner(app)
++        await runner.setup()
++        site=web.TCPSite(runner,'127.0.0.1',0)
++        await site.start()
++        port=site._server.sockets[0].getsockname()[1]
++        try:
++            result=await probe_bridge(Config(mcp_url=f'http://127.0.0.1:{port}/mcp'),
++                                      target_place=123,target_universe=456,timeout=5)
++            self.assertEqual(result['identity'],'matched')
++            self.assertTrue(result['bridge_ready'])
++            self.assertEqual(calls,['initialize','notifications/initialized','tools/list','tools/call'])
++        finally:
++            await runner.cleanup()
++
++
++class AdditionalReadinessSafetyTests(unittest.TestCase):
++    def test_corrupt_selected_game_does_not_crash(self):
++        with tempfile.TemporaryDirectory() as root:
++            Path(root,'selected-game.json').write_text(json.dumps({'placeId':'garbled','universeId':'no'}))
++            self.assertEqual(saved_state(root)['target_place_id'],0)
++
++    def test_stale_supervisor_target_not_marked_ready(self):
++        with tempfile.TemporaryDirectory() as root:
++            Path(root,'selected-game.json').write_text(json.dumps({'placeId':888,'universeId':456}))
++            Path(root,'session_supervisor.json').write_text(json.dumps({
++                'schema':1,'status':'healthy','active_operation':None,
++                'target_place_id':123,'target_universe_id':456}))
++            snapshot=saved_state(root)
++            self.assertTrue(snapshot['selection_pending_revalidation'])
++            self.assertEqual(overall(snapshot,{'bridge_ready':True})['result'],
++                             'SELECTION_PENDING_REVALIDATION')

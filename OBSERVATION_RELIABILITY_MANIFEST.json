@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "baseline": "scriptbot_autonomous_verification_20261109.zip",
+  "files": [
+    {
+      "path": "feature_test_plans.py",
+      "before_sha256": "d598b55da066fcd9b7434d78b88d7807e831c6fafe3c5f202d4dd9c441dbc7ba",
+      "after_sha256": "7e276c33c5b11048a8506d59a47d5d3dde26abd25cc18d1e54c841b519eb002c"
+    },
+    {
+      "path": "test_production_observation_quality.py",
+      "before_sha256": null,
+      "after_sha256": "d2e1f490262e28add8efb7135d483ca19b54af1a49f06a3325585b4da5025e43"
+    },
+    {
+      "path": "deploy/apply_observation_update.py",
+      "before_sha256": null,
+      "after_sha256": "777c64e1c3980fc1b0a4ec98cf2f0d2d833eb564178cdcf9c1df8a526dba73ff"
+    },
+    {
+      "path": "OBSERVATION_RELIABILITY_RELEASE.md",
+      "before_sha256": null,
+      "after_sha256": "8c166d60cd844097f09b5d38d5d0220fce801436790a34e3be3875299be453d5"
+    }
+  ]
+}
