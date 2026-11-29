@@ -1023,15 +1023,24 @@ class Pipeline:
                     research_count = sum(1 for c in choices if c.source_url)
                 except (OSError, ValueError, asyncio.TimeoutError, aiohttp.ClientError):
                     pass  # Research is optional; never block live discovery.
+            # Evidence from this place's own earlier learning runs outranks
+            # goal hypotheses and public research; still unverified behaviour.
+            from feature_picker import add_learned_choices, learned_candidates
+            try:
+                learned = learned_candidates(self.config.data_dir, int(ref.place_id))
+                choices = add_learned_choices(choices, learned)
+            except (OSError, ValueError):
+                learned = []  # A damaged dump must never break the picker.
             # Bind every candidate (including public research) to the verified live place.
             # Public findings remain untrusted suggestions, not gameplay evidence.
             from dataclasses import replace
             choices = [replace(c, place_id=ref.place_id, job_id=snapshot['jobId'][:100],
                                game_id=int(snapshot.get('gameId') or 0))
                        for c in choices]
-            message = ('Found %d possible features (%d from public research). '
+            message = ('Found %d possible features (%d from public research%s). '
                        'Public claims are untrusted; none are behaviorally verified.'
-                       % (len(choices), research_count))
+                       % (len(choices), research_count,
+                          ', %d from this place\'s earlier learning runs' % len(learned) if learned else ''))
             if lobby_only:
                 message = ('LOBBY DETECTED at place %s. These are lobby objects, NOT the gameplay mechanics. '
                            'An automatic queue attempt was made; the gameplay destination was not confirmed. '

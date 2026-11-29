@@ -1622,7 +1622,19 @@ def decide(analysis: Analysis) -> dict:
     summary += [f"{f['feature']} ({f['targets']} target(s), confidence {f['confidence']})" for f in features]
     if analysis.monetized:
         summary.append(f"{analysis.monetized} paid/Robux interaction point(s) ignored")
-    return {'features': features, 'learned': learned, 'summary': summary}
+    # Ranked suggestions: never offer a currency-spending feature first, and
+    # prefer what the probe actually saw working over name-only inference.
+    ranked = sorted(features, key=lambda f: (bool(f.get('spends_currency')),
+                                            not bool(f.get('verified')),
+                                            -float(f.get('confidence') or 0.0),
+                                            -int(f.get('targets') or 0)))
+    suggestions = [{'feature': f['feature'], 'mechanic': f.get('mechanic', ''),
+                    'confidence': f.get('confidence', 0.0), 'targets': f.get('targets', 0),
+                    'spends_currency': bool(f.get('spends_currency')),
+                    'verified': bool(f.get('verified')),
+                    'evidence': ((f['why'][0] if f.get('why') else 'inferred from names only')[:160])}
+                   for f in ranked[:8]]
+    return {'features': features, 'learned': learned, 'summary': summary, 'suggestions': suggestions}
 
 
 # ------------------------------------------------------------------------------------- storage ---

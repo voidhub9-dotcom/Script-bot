@@ -189,6 +189,8 @@ def choice_label(candidate: Candidate, choices: list[Candidate]) -> str:
 def choice_description(candidate: Candidate) -> str:
     """Expose origin and uncertainty without implying behavioral verification."""
     if candidate.proposed:
+        if candidate.kind == "LearnedFeature":
+            return "Learned in an earlier scan of this place · not verified · investigate first"[:100]
         return (("Public research · unverified · investigate first" if candidate.source_url else "Idea from game clues · not verified · investigate first"))[:100]
     parent = ' / '.join(candidate.path.split('.')[:-1][-3:]) or 'root'
     return f"{candidate.kind} · {parent} · behavior unknown"[:100]
@@ -232,16 +234,79 @@ def request_for_selection(selected: list[Candidate]) -> str:
             'report the missing evidence instead of implementing a fake feature.')
 
 
+def _normalized_title(title: str) -> str:
+    """Fuzzy key for suggestion dedupe: case/punctuation/filler-insensitive."""
+    words = re.findall(r"[a-z0-9]+", title.lower())
+    return " ".join(w for w in words if w not in _FILLER and w != "auto")
+
+
+def learned_candidates(data_dir: str, place_id: int, *, limit: int = 3) -> list[Candidate]:
+    """Turn an earlier learning run for THIS place into ranked suggestions.
+
+    The dump is place-bound and checksum-verified by game_profile.load_dump;
+    its features are still only evidence-backed *hypotheses*, so they are
+    proposed with their original confidence and an explicit unverified label.
+    Currency-spending features are never surfaced here.
+    """
+    try:
+        from game_profile import load_dump
+        dump = load_dump(data_dir, place_id)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(dump, dict):
+        return []
+    features = dump.get("features")
+    if not isinstance(features, list):
+        return []
+    ranked = sorted(
+        (f for f in features if isinstance(f, dict) and not f.get("spends_currency")
+         and isinstance(f.get("feature"), str) and int(f.get("targets") or 0) > 0),
+        key=lambda f: (not f.get("verified"), -float(f.get("confidence") or 0.0),
+                       -int(f.get("targets") or 0)))
+    out: list[Candidate] = []
+    for feature in ranked[:max(0, min(int(limit), 5))]:
+        title = feature["feature"].strip()[:65]
+        why = feature.get("why") or []
+        evidence = "learned in an earlier scan of this place: " + (
+            str(why[0])[:100] if why and str(why[0]).strip() else "object evidence; behavior unverified")
+        key = hashlib.sha256(("learned:" + title).encode()).hexdigest()[:12]
+        out.append(Candidate(title, "learned:" + key, "LearnedFeature",
+                             evidence + "; still unverified", True))
+    return out
+
+
+def add_learned_choices(existing: list[Candidate], learned: list[Candidate], *, cap: int = 25) -> list[Candidate]:
+    """Lead the picker with evidence from this place's own learning runs.
+
+    Learned suggestions outrank goal-planner hypotheses, public research and
+    raw objects; duplicates of any existing suggestion are dropped.
+    """
+    if not learned:
+        return existing[:cap]
+    output = list(existing)
+    titles = {_normalized_title(item.title) for item in output}
+    keep = [item for item in learned if _normalized_title(item.title) not in titles]
+    if not keep:
+        return output[:cap]
+    fresh_titles = {_normalized_title(item.title) for item in keep}
+    titles |= fresh_titles
+    return (keep + output)[:cap]
+
+
 def add_research_choices(existing: list[Candidate], research_results: list[dict], *, cap: int = 25) -> list[Candidate]:
     """Research can suggest investigation goals but never callable remote contracts."""
     from game_web_research import research_goals
     output = list(existing)
-    titles = {item.title.casefold() for item in output}
+    titles = {_normalized_title(item.title) for item in output}
+    added = 0
     for item in research_goals(research_results):
+        if added >= 4:
+            break
         title = item["title"]
-        if title.casefold() in titles:
+        if _normalized_title(title) in titles:
             continue
-        titles.add(title.casefold())
+        titles.add(_normalized_title(title))
+        added += 1
         key = hashlib.sha256((title + item["url"]).encode()).hexdigest()[:12]
         candidate = Candidate(title, "research:" + key, "PublicResearch",
                               "untrusted public claim: " + item.get("summary", "")[:110] + ("; Powered by ScriptBlox.com" if item.get("provider") == "scriptblox" else "") + "; gameplay unverified", True, (), item["url"])

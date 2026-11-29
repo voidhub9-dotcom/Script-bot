@@ -108,3 +108,27 @@ All changes are offline-verified: 712 tests pass, 0 failures
   Egg, universe 10765288803) both work live.
 - **.github/workflows/ci.yml** — CI runs the full offline suite plus the
   live loopback smoke on every push and PR (Python 3.12).
+
+### Auto-learner & feature suggestions upgrade (2026-11-29)
+
+- **game_profile.decide() — ranked `suggestions`** — the learner now emits a
+  top-8 ranked suggestion list: non-spending features first, probe-verified
+  before name-only inference, then confidence and target count. Each entry
+  carries a one-line evidence summary and explicit `spends_currency`/`verified`
+  flags.
+- **feature_picker.learned_candidates()/add_learned_choices()** — earlier
+  learning runs for the selected place (place-bound, checksum-verified dumps)
+  now surface as leading picker suggestions with their original confidence and
+  an explicit "still unverified" label. Currency-spending features are never
+  surfaced. Damaged dumps can never break the picker.
+- **pipeline.discover_feature_choices()** — learned suggestions are merged
+  above goal-planner hypotheses and public research, and the picker message
+  reports how many came from this place's own learning runs.
+- **feature_picker.add_research_choices()** — research dedupe is now
+  punctuation/case/filler-insensitive ("Auto Farm Eggs!" == "auto farm eggs"),
+  and research additions are capped at 4 per picker run.
+- **choice_description()** — LearnedFeature entries get their own origin line.
+- tests/test_learner_upgrade.py: 8 tests (suggestion ranking, cap, fuzzy
+  research dedupe, learned-suggestion surfacing/ranking/merge).
+
+721 offline tests pass; live loopback smoke PASS.
