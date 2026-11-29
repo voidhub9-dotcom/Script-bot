@@ -25,6 +25,34 @@ def _csv(name: str, default: str = "") -> list[str]:
     return [x.strip() for x in raw.split(",") if x.strip()]
 
 
+class ConfigError(ValueError):
+    """An environment value is malformed; the variable is named in the message."""
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer between {lo} and {hi}, got {raw.strip()!r}") from None
+    return max(lo, min(hi, value))
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        raise ConfigError(f"{name} must be a number between {lo} and {hi}, got {raw.strip()!r}") from None
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ConfigError(f"{name} must be a finite number, got {raw.strip()!r}")
+    return max(lo, min(hi, value))
+
+
 @dataclass(frozen=True)
 class Config:
     discord_token: str = ""
@@ -129,7 +157,7 @@ class Config:
                 "/home/ubuntu/.nvm/versions/node/v20.20.2/bin/freebuff",
             ),
             freebuff_cli_model=os.getenv("FREEBUFF_CLI_MODEL", ""),
-            freebuff_cli_timeout=int(os.getenv("FREEBUFF_CLI_TIMEOUT", "600")),
+            freebuff_cli_timeout=_env_int("FREEBUFF_CLI_TIMEOUT", 600, 1, 3600),
             openrouter_key=os.getenv("OPENROUTER_API_KEY", ""),
             openrouter_model=os.getenv("OPENROUTER_MODEL", "qwen/qwen3-coder-next"),
             openrouter_url="https://openrouter.ai/api/v1/chat/completions",
@@ -139,14 +167,15 @@ class Config:
             in ("1", "true", "yes", "on"),
             quality_router_enabled=os.getenv("QUALITY_ROUTER_ENABLED", "1").lower() not in ("0", "false", "no"),
             deterministic_snowy_shell=os.getenv("DETERMINISTIC_SNOWY_SHELL", "0").lower() in ("1", "true", "yes", "on"),
-            passive_observation_seconds=max(0, min(60, int(os.getenv("PASSIVE_OBSERVATION_SECONDS", "0")))),
+            passive_observation_seconds=_env_int("PASSIVE_OBSERVATION_SECONDS", 0, 0, 60),
             autonomous_general_fallback=os.getenv("AUTONOMOUS_GENERAL_FALLBACK", "1").lower() not in ("0", "false", "no"),
             universal_toolkit=os.getenv("UNIVERSAL_TOOLKIT", "1").lower() not in ("0", "false", "no"),
             game_profile=os.getenv("GAME_PROFILE", "1").lower() not in ("0", "false", "no"),
             profile_active_probe=os.getenv("PROFILE_ACTIVE_PROBE", "1").lower() not in ("0", "false", "no"),
-            profile_observe_seconds=max(0, min(120, int(os.getenv(
+            profile_observe_seconds=_env_int(
                 "PROFILE_OBSERVE_SECONDS",
-                "30" if os.getenv("AUTO_LEARN", "1").lower() not in ("0", "false", "no") else "0")))),
+                30 if os.getenv("AUTO_LEARN", "1").lower() not in ("0", "false", "no") else 0,
+                0, 120),
             auto_learn=os.getenv("AUTO_LEARN", "1").lower() not in ("0", "false", "no"),
             profile_read_scripts=os.getenv("PROFILE_READ_SCRIPTS", "1").lower() not in ("0", "false", "no"),
             game_web_research_enabled=os.getenv("GAME_WEB_RESEARCH_ENABLED", "1").lower() not in ("0", "false", "no"),
@@ -163,21 +192,21 @@ class Config:
             fallback_key=os.getenv("FALLBACK_API_KEY", ""),
             fallback_model=os.getenv("FALLBACK_MODEL", ""),
             fallback_url=os.getenv("FALLBACK_URL", ""),
-            max_context_chars=int(os.getenv("MAX_CONTEXT_CHARS", "60000")),
-            request_timeout=max(45, min(900, int(os.getenv("REQUEST_TIMEOUT", "420")))),
-            generate_attempts=max(1, min(8, int(os.getenv("GENERATE_ATTEMPTS", "5")))),
-            revise_attempts=max(1, min(6, int(os.getenv("REVISE_ATTEMPTS", "3")))),
+            max_context_chars=_env_int("MAX_CONTEXT_CHARS", 60000, 1000, 2_000_000),
+            request_timeout=_env_int("REQUEST_TIMEOUT", 420, 45, 900),
+            generate_attempts=_env_int("GENERATE_ATTEMPTS", 5, 1, 8),
+            revise_attempts=_env_int("REVISE_ATTEMPTS", 3, 1, 6),
             data_dir=os.getenv("DATA_DIR", "data"),
-            monthly_api_budget_usd=max(0.0, float(os.getenv("MONTHLY_API_BUDGET_USD", "0"))),
-            max_api_requests_per_run=max(1, min(80, int(os.getenv("MAX_API_REQUESTS_PER_RUN", "16")))),
-            max_run_seconds=max(30.0, min(7200.0, float(os.getenv("MAX_RUN_SECONDS", "1800")))),
-            bridge_breaker_threshold=max(1, min(10, int(os.getenv("BRIDGE_BREAKER_THRESHOLD", "2")))),
-            bridge_breaker_cooldown=max(10, min(3600, int(os.getenv("BRIDGE_BREAKER_COOLDOWN", "120")))),
+            monthly_api_budget_usd=_env_float("MONTHLY_API_BUDGET_USD", 0.0, 0.0, 1_000_000.0),
+            max_api_requests_per_run=_env_int("MAX_API_REQUESTS_PER_RUN", 16, 1, 80),
+            max_run_seconds=_env_float("MAX_RUN_SECONDS", 1800.0, 30.0, 7200.0),
+            bridge_breaker_threshold=_env_int("BRIDGE_BREAKER_THRESHOLD", 2, 1, 10),
+            bridge_breaker_cooldown=_env_int("BRIDGE_BREAKER_COOLDOWN", 120, 10, 3600),
             session_supervisor_enabled=os.getenv('SESSION_SUPERVISOR_ENABLED', '1').lower()
                 in ('1','true','yes','on'),
-            session_recovery_threshold=max(1, min(8, int(os.getenv('SESSION_RECOVERY_THRESHOLD','3')))),
-            session_recovery_cooldown=max(1, min(3600, int(os.getenv('SESSION_RECOVERY_COOLDOWN','60')))),
-            session_recovery_attempts=max(1, min(3, int(os.getenv('SESSION_RECOVERY_ATTEMPTS','2')))),
+            session_recovery_threshold=_env_int("SESSION_RECOVERY_THRESHOLD", 3, 1, 8),
+            session_recovery_cooldown=_env_int("SESSION_RECOVERY_COOLDOWN", 60, 1, 3600),
+            session_recovery_attempts=_env_int("SESSION_RECOVERY_ATTEMPTS", 2, 1, 3),
         )
 
     def validate(self) -> list[str]:

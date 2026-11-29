@@ -11,3 +11,7 @@ data/
 *.pem
 *.key
 *.p12
+# Local tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
