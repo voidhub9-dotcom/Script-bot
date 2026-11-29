@@ -132,3 +132,27 @@ All changes are offline-verified: 712 tests pass, 0 failures
   research dedupe, learned-suggestion surfacing/ranking/merge).
 
 721 offline tests pass; live loopback smoke PASS.
+
+### Discord bot hardening (2026-11-29)
+
+- **Global command error handling (was missing entirely).** Slash commands and
+  prefix commands now have handlers: CheckFailure / NotOwner / cooldown /
+  disabled get clean ephemeral one-liners ("Slow down; try again in 30s."),
+  CommandNotFound stays silent, unexpected exceptions are logged with the full
+  traceback while the user only sees "That command failed" — never a stack.
+  Cooldown is checked before CheckFailure (it subclasses it, so the branch
+  was otherwise unreachable).
+- **Resilient command sync.** `setup_hook` now retries `tree.sync` up to 3
+  times with backoff (per guild or global); a transient Discord API hiccup at
+  boot no longer kills the whole bot process.
+- **`/monitorset` reset semantics.** `reset` now wins explicitly: values passed
+  together with `reset` are ignored and the reply says "(values ignored)"
+  instead of silently applying custom settings after a reset.
+- **Dashboard live-refresh crash-guard.** `_dash_loop` previously died
+  silently on non-HTTP edit errors (leaving the card claiming "live") and
+  retried forever on persistent snapshot failures; it now gives up cleanly
+  after 10 consecutive failures with a log line.
+- tests/test_discord_upgrade.py: 7 tests (error reply paths, tree/prefix
+  handler branches, cooldown precedence, reset semantics, dash-loop give-up).
+
+728 offline tests pass; live loopback smoke PASS.

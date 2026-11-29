@@ -163,6 +163,22 @@ async def sync_ivory_emojis(bot: commands.Bot) -> None:
     if EMOJI_MAP:
         LOG.info("%d custom emoji active", len(EMOJI_MAP))
 
+async def _report_command_failure(ctx_or_interaction, message: str) -> None:
+    """Best-effort clean error reply; never leaks tracebacks to users."""
+    try:
+        # Duck-typed: an (app-command) interaction carries response/followup;
+        # a prefix-command Context instead carries reply().
+        if hasattr(ctx_or_interaction, "response") and hasattr(ctx_or_interaction, "followup"):
+            if ctx_or_interaction.response.is_done():
+                await ctx_or_interaction.followup.send(message, ephemeral=True)
+            else:
+                await ctx_or_interaction.response.send_message(message, ephemeral=True)
+        else:
+            await ctx_or_interaction.reply(message, mention_author=False)
+    except Exception:
+        LOG.debug("error reply could not be delivered", exc_info=True)
+
+
 class ScriptBot(commands.Bot):
     def __init__(self, config: Config) -> None:
         intents = discord.Intents.default()
@@ -182,15 +198,83 @@ class ScriptBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         self.add_view(ChannelMenuView(self))
+        self.tree.on_error = self._on_tree_error
+        await self._sync_commands_resilient()
+
+    async def _sync_commands_resilient(self, attempts: int = 3) -> None:
+        """Sync slash commands with bounded retries: a transient Discord API
+        failure at boot must not take the whole bot down."""
         if self.config.guild_ids:
             for gid in self.config.guild_ids:
                 guild = discord.Object(id=gid)
                 self.tree.copy_global_to(guild=guild)
-                await self.tree.sync(guild=guild)
+                await self._sync_with_retry(guild=guild, attempts=attempts)
                 LOG.info("synced commands to guild %s", gid)
         else:
-            await self.tree.sync()
+            await self._sync_with_retry(attempts=attempts)
             LOG.info("synced global commands")
+
+    async def _sync_with_retry(self, guild=None, attempts: int = 3) -> None:
+        for attempt in range(1, max(1, attempts) + 1):
+            try:
+                await self.tree.sync(guild=guild)
+                return
+            except (discord.HTTPException, OSError) as exc:
+                if attempt >= attempts:
+                    LOG.error("command sync failed after %d attempt(s): %s", attempt, exc)
+                    raise
+                wait = 2.0 * attempt
+                LOG.warning("command sync attempt %d failed (%s); retrying in %.0fs",
+                            attempt, exc, wait)
+                await asyncio.sleep(wait)
+
+    async def _on_tree_error(self, interaction: discord.Interaction,
+                             error: app_commands.AppCommandError) -> None:
+        """Slash-command errors: known failures get a clean message, the rest are logged."""
+        # CommandOnCooldown subclasses CheckFailure: check it first.
+        if isinstance(error, app_commands.CommandOnCooldown):
+            await _report_command_failure(
+                interaction, f"Slow down; try again in {error.retry_after:.0f}s.")
+            return
+        if isinstance(error, app_commands.CheckFailure):
+            await _report_command_failure(interaction, "You are not allowed to use this command here.")
+            return
+        if isinstance(error, app_commands.CommandInvokeError):
+            LOG.exception("app command failed: %s", getattr(interaction, "command", None),
+                          exc_info=(type(error.original), error.original,
+                                    error.original.__traceback__))
+            await _report_command_failure(
+                interaction, "That command failed. Check the bot logs for details.")
+            return
+        LOG.error("unhandled app command error: %s", type(error).__name__)
+        await _report_command_failure(interaction, "That command failed.")
+
+    async def on_command_error(self, ctx: commands.Context,
+                               error: commands.CommandError) -> None:
+        """Prefix-command errors: silent for noise, clean for the rest."""
+        if isinstance(error, commands.CommandNotFound):
+            return
+        if isinstance(error, commands.NotOwner):
+            await _report_command_failure(ctx, "Only the bot owner may use this command.")
+            return
+        # CommandOnCooldown subclasses CheckFailure: check it first.
+        if isinstance(error, commands.CommandOnCooldown):
+            await _report_command_failure(ctx, f"Slow down; try again in {error.retry_after:.0f}s.")
+            return
+        if isinstance(error, (commands.MissingPermissions, commands.CheckFailure)):
+            await _report_command_failure(ctx, "You are not allowed to use this command here.")
+            return
+        if isinstance(error, commands.DisabledCommand):
+            await _report_command_failure(ctx, "That command is currently disabled.")
+            return
+        if isinstance(error, commands.CommandInvokeError):
+            LOG.exception("command failed: %s", ctx.command,
+                          exc_info=(type(error.original), error.original,
+                                    error.original.__traceback__))
+            await _report_command_failure(ctx, "That command failed. Check the bot logs for details.")
+            return
+        LOG.error("unhandled command error (%s): %s", type(error).__name__, error)
+        await _report_command_failure(ctx, "That command failed.")
 
     async def on_ready(self) -> None:
         LOG.info("logged in as %s (%s)", self.user, getattr(self.user, "id", "?"))
@@ -2523,18 +2607,29 @@ async def _dash_loop(
 ) -> None:
     """Refresh a dashboard card with live stats every _DASH_INTERVAL seconds."""
     place = int(view.session.get("place_id") or 0)
+    consecutive_failures = 0
     try:
         while True:
             await asyncio.sleep(_DASH_INTERVAL)
             try:
                 client_line, stats = await bot.pipeline.dash_snapshot(place)
             except Exception:
+                consecutive_failures += 1
+                if consecutive_failures >= 10:
+                    LOG.warning("dashboard live refresh giving up after repeated snapshot failures")
+                    return
                 continue
+            consecutive_failures = 0
             try:
                 await message.edit(
                     view=view.refresh(client_line, stats, live=True))
             except discord.HTTPException:
                 return
+            except Exception:
+                consecutive_failures += 1
+                if consecutive_failures >= 10:
+                    LOG.exception("dashboard live refresh crashed repeatedly")
+                    return
     except asyncio.CancelledError:
         pass
 
@@ -2706,17 +2801,23 @@ def build_bot(config: Config) -> ScriptBot:
             await ctx.send(view=v2_text("No game selected",
                                         "Pick a game with /menu first.", RED))
             return
-        if reset:
-            monitor_settings.reset(bot.config.data_dir, place_id)
         provided = any(value is not None for value in (stall, cooldown, respawn))
-        if provided:
+        if reset:
+            # Reset wins; values passed together with reset are ignored on purpose.
+            monitor_settings.reset(bot.config.data_dir, place_id)
+            updated = monitor_settings.settings_for(bot.config.data_dir, place_id)
+            title = "Monitor settings reset"
+            if provided:
+                title += " (values ignored)"
+        elif provided:
             updated = monitor_settings.update(bot.config.data_dir, place_id,
                                               stall_checks=stall, alert_cooldown=cooldown,
                                               dead_grace=respawn)
+            title = "Monitor settings saved"
         else:
             updated = monitor_settings.settings_for(bot.config.data_dir, place_id)
+            title = "Monitor settings"
         custom = monitor_settings.is_custom(bot.config.data_dir, place_id)
-        title = "Monitor settings reset" if reset and not provided else "Monitor settings saved"
         body = (f"Game: **{selected.get('game') or place_id}** (`{place_id}`)\n"
                 f"Stall checks: **{updated['stall_checks']}**\n"
                 f"Alert cooldown: **{updated['alert_cooldown']:.0f}s**\n"
