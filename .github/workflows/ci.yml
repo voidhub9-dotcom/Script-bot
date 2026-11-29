@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install lupa
+      - name: Compile check
+        run: python -m compileall -q -x '(^|/)(data|\.venv|__pycache__)/' .
+      - name: Offline test suite
+        env:
+          DATA_DIR: ${{ runner.temp }}/sb-data
+        run: python -m pytest -q
+      - name: Live loopback smoke test
+        env:
+          DATA_DIR: ${{ runner.temp }}/sb-live
+        run: python deploy/live_smoke.py

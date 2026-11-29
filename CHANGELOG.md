@@ -88,3 +88,23 @@ All changes are offline-verified: 712 tests pass, 0 failures
 - `bot.py --check`, `deploy/production_check.py` behave as designed
 - Static analysis: pyflakes clean (no undefined names), ruff bugbear/async
   rules reviewed, mypy flagged items all confirmed guarded
+
+### Live testing (sandbox, 2026-11-29)
+
+- **deploy/live_smoke.py** — new end-to-end live smoke harness (loopback only,
+  no external services): a real MCP HTTP/JSON-RPC bridge server on 127.0.0.1,
+  then the production `production_readiness.probe_bridge` health check and a
+  full `pipeline.generate()` cycle with a stub LLM — broken candidate →
+  measured console failure → retry with fixed candidate → live startup
+  verification (console/soak/probe/hook/UI) → session supervisor ends
+  `healthy` → run recorded in the usage ledger. Result in sandbox: PASS.
+- **Live Discord API check** — the real discord.py login path reached
+  discord.com from the sandbox and failed auth exactly as expected
+  (`LoginFailure: Improper token has been passed`), confirming the client
+  wiring and network path.
+- **Live Roblox API check** — `roblox.resolve()` against the real public API:
+  name search ("brookhaven" → Brookhaven RP, place 4924922222, universe
+  314654282) and place-ID resolution (114326934417838 → Break and Steal an
+  Egg, universe 10765288803) both work live.
+- **.github/workflows/ci.yml** — CI runs the full offline suite plus the
+  live loopback smoke on every push and PR (Python 3.12).
